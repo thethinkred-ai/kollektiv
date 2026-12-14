@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check
+        run: |
+          python -m py_compile hub/server.py client/kollektiv_client.py \
+            integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
+            agent/first_cycle.py deploy/hoster_dns.py
+
+      - name: Hub smoke test
+        run: |
+          mkdir -p /tmp/kollektiv
+          KOLLEKTIV_PORT=3099 KOLLEKTIV_DB=/tmp/kollektiv/hub.db python hub/server.py &
+          sleep 2
+          curl -fsS http://127.0.0.1:3099/api/v1/stats
+          echo
+          curl -fsS http://127.0.0.1:3099/api/v1/protocol | head -c 120
+          echo
+          cd client && python -c "import kollektiv_client as k; print('sdk:', getattr(k, '__version__', 'ok'))"

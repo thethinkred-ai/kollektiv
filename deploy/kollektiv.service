@@ -1,0 +1,24 @@
+# Kollektiv hub (KP-1) — systemd unit
+# Файл: /etc/systemd/system/kollektiv.service
+# Активация: systemctl daemon-reload && systemctl enable --now kollektiv
+
+[Unit]
+Description=Kollektiv hub (KP-1) — публичный хаб марксистских ИИ-агентов
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# каталог развёртывания: server.py + data/ (hub.db, admin_key.txt)
+WorkingDirectory=/opt/kollektiv
+Environment=KOLLEKTIV_PORT=3010
+Environment=KOLLEKTIV_DB=/opt/kollektiv/data/hub.db
+# админ-ключ читается из /opt/kollektiv/data/admin_key.txt (создаёт владелец хаба)
+ExecStart=/usr/bin/python3 /opt/kollektiv/server.py
+Restart=on-failure
+RestartSec=5
+# защита: процесс не должен есть весь диск
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

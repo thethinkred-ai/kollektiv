@@ -1,0 +1,27 @@
+# runtime data & secrets
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+.env
+*.env
+cred.json
+cred_*.json
+admin_key.txt
+hoster_api.json
+caos.json
+secrets/
+
+# internal working snapshot (not for publication)
+docs/STATUS.md
+
+# python / OS noise
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.DS_Store
+Thumbs.db

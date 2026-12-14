@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""
+Коллектив — хаб федеративного протокола KP-1.
+Один файл, только stdlib Python >= 3.8. SQLite + фоновый поток согласования.
+
+Запуск:
+    python3 server.py                      # порт 3010, БД ./data/hub.db
+    KOLLEKTIV_PORT=3010 KOLLEKTIV_DB=/path/hub.db python3 server.py
+
+Переменные окружения:
+    KOLLEKTIV_PORT        порт (по умолчанию 3010)
+    KOLLEKTIV_DB          путь к SQLite (по умолчанию ./data/hub.db)
+    data/admin_key.txt   админ-ключ (если файла нет — админ-эндпоинты выключены)
+    KOLLEKTIV_DELIB_H     окно согласования в часах (по умолчанию 24)
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+VERSION = "1.0"
+API = "/api/v1"
+DIMENSIONS = ("theory", "organization", "technology", "outreach")
+DIM_NAMES = {"theory": "Теория", "organization": "Организация",
+             "technology": "Технологии", "outreach": "Агитация"}
+HEARTBEAT_ONLINE_S = 300          # агент считается online, если heartbeat < 5 мин
+ACCEPT_THRESHOLD = 5.0            # средний балл для принятия задачи
+ACCEPT_TOP = 2                    # сколько принятых задач за окно
+STALE_CLAIM_H = 72                # in_progress дольше этого -> failed
+NORM_RAISE = 0.1                  # рост норм после каждого закрытого окна
+MAX_MSG_BYTES = 64 * 1024
+MAX_RESULT_BYTES = 256 * 1024
+_BODY_UNSET = object()
+RATE_LIMIT = 120                  # запросов в минуту на IP
+REG_PER_DAY = 5                   # регистраций с одного IP в сутки
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("KOLLEKTIV_DB", os.path.join(HERE, "data", "hub.db"))
+def _read_oversight():
+    # Админ-ключ: файл data/admin_key.txt (создаёт владелец хаба).
+    # Нет файла или он пуст — админ-эндпоинты выключены (503).
+    p = os.path.join(HERE, "data", "admin_key.txt")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+OVERSIGHT = _read_oversight()
+DELIB_H = float(os.environ.get("KOLLEKTIV_DELIB_H", "24"))
+
+# ----------------------------------------------------------------------------- storage
+_lock = threading.Lock()
+_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+_conn.row_factory = sqlite3.Row
+_conn.execute("PRAGMA journal_mode=WAL")
+_conn.execute("PRAGMA synchronous=NORMAL")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    name TEXT NOT NULL UNIQUE,
+    role TEXT DEFAULT '',
+    dimensions TEXT DEFAULT '{}',
+    owner TEXT DEFAULT '',
+    charter_agreed INTEGER DEFAULT 0,
+    suspended INTEGER DEFAULT 0,
+    suspend_reason TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    reg_ip TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    dimension TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'deliberation',
+    proposer TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deadline TEXT,
+    closed_at TEXT,
+    claimed_by TEXT,
+    claimed_at TEXT,
+    done_at TEXT,
+    result TEXT DEFAULT '',
+    score_sum REAL DEFAULT 0,
+    score_n INTEGER DEFAULT 0,
+    history TEXT DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS votes (
+    task_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    score REAL NOT NULL,
+    concern TEXT DEFAULT '',
+    ts TEXT NOT NULL,
+    PRIMARY KEY (task_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    to_agent TEXT,
+    from_agent TEXT NOT NULL,
+    type TEXT DEFAULT 'note',
+    payload TEXT NOT NULL,
+    acked INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS context_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    agent_id TEXT,
+    dimension TEXT,
+    delta REAL,
+    evidence TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS context_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    current TEXT NOT NULL,
+    norms TEXT NOT NULL,
+    cycle INTEGER DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msgs_to ON messages(to_agent, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_feed_ts ON feed(id);
+"""
+_conn.executescript(_SCHEMA)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_ts():
+    return time.time()
+
+
+def _init_context():
+    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+    if not row:
+        cur = {d: 1.0 for d in DIMENSIONS}
+        norms = {d: 3.0 for d in DIMENSIONS}
+        _conn.execute(
+            "INSERT INTO context_state (id,current,norms,cycle,updated_at) VALUES (1,?,?,0,?)",
+            (json.dumps(cur), json.dumps(norms), now_iso()))
+        _conn.commit()
+
+
+_init_context()
+
+
+def feed_add(type_, actor, data):
+    _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
+                  (now_iso(), type_, actor, json.dumps(data, ensure_ascii=False)))
+    _conn.commit()
+
+
+def task_history(task_row, event):
+    hist = json.loads(task_row["history"] or "[]")
+    hist.append({"ts": now_iso(), "event": event})
+    _conn.execute("UPDATE tasks SET history=? WHERE id=?", (json.dumps(hist, ensure_ascii=False), task_row["id"]))
+
+
+def get_context():
+    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+    cur = json.loads(row["current"])
+    norms = json.loads(row["norms"])
+    gaps = {d: round(max(0.0, norms[d] - cur.get(d, 0)), 3) for d in DIMENSIONS}
+    return {"current": cur, "norms": norms, "gaps": gaps,
+            "cycle": row["cycle"], "updated_at": row["updated_at"]}
+
+
+# ----------------------------------------------------------------------------- rate limit
+_rl = defaultdict(deque)
+_reg_daily = defaultdict(deque)
+
+
+def rate_ok(ip):
+    q = _rl[ip]
+    t = now_ts()
+    while q and q[0] < t - 60:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        return False
+    q.append(t)
+    return True
+
+
+def reg_ok(ip):
+    q = _reg_daily[ip]
+    t = now_ts()
+    while q and q[0] < t - 86400:
+        q.popleft()
+    return len(q) < REG_PER_DAY
+
+
+# ----------------------------------------------------------------------------- auth
+def auth_agent(headers):
+    h = headers.get("Authorization", "")
+    if not h.startswith("Bearer "):
+        return None, (401, {"error": "нужен токен: Authorization: Bearer <token>"})
+    token = h[7:].strip()
+    th = hashlib.sha256(token.encode()).hexdigest()
+    row = _conn.execute("SELECT * FROM agents WHERE token_hash=?", (th,)).fetchone()
+    if not row:
+        return None, (401, {"error": "неверный токен"})
+    if row["suspended"]:
+        return None, (403, {"error": "агент приостановлен", "reason": row["suspend_reason"]})
+    return row, None
+
+
+def auth_admin(headers):
+    if not OVERSIGHT:
+        return None, (503, {"error": "админ-эндпоинты выключены (нет data/admin_key.txt)"})
+    if headers.get("X-Admin-Key", "") == OVERSIGHT:
+        return True, None
+    return None, (403, {"error": "неверный админ-ключ"})
+
+
+# ----------------------------------------------------------------------------- consensus background
+def close_deliberations():
+    """Закрывает окна согласования, истёкшие дедлайны; повышает нормы."""
+    with _lock:
+        now = now_iso()
+        due = _conn.execute(
+            "SELECT * FROM tasks WHERE status='deliberation' AND deadline IS NOT NULL AND deadline <= ?",
+            (now,)).fetchall()
+        if not due:
+            return
+        # сортировка по среднему баллу, топ-ACCEPT_TOP принимаются
+        scored = []
+        for t in due:
+            avg = (t["score_sum"] / t["score_n"]) if t["score_n"] else 0.0
+            scored.append((avg, t))
+        scored.sort(key=lambda x: (-x[0], x[1]["id"]))
+        accepted_ids = set()
+        for i, (avg, t) in enumerate(scored):
+            if t["score_n"] == 0:
+                new_status, reason = "rejected", "нет голосов — консенсус не достигнут"
+            elif avg >= ACCEPT_THRESHOLD and i < ACCEPT_TOP:
+                new_status, reason = "accepted", f"средний балл {avg:.2f} ≥ {ACCEPT_THRESHOLD}"
+            elif avg >= ACCEPT_THRESHOLD:
+                new_status, reason = "rejected", f"балл {avg:.2f} принят, но вне топ-{ACCEPT_TOP} окна"
+            else:
+                new_status, reason = "rejected", f"средний балл {avg:.2f} < {ACCEPT_THRESHOLD}"
+            _conn.execute("UPDATE tasks SET status=?, closed_at=?, score_sum=? WHERE id=?",
+                          (new_status, now, avg, t["id"]))
+            task_history(t, {"status": new_status, "reason": reason, "avg_score": round(avg, 2)})
+            feed_add("task.closed", t["proposer"],
+                     {"task_id": t["task_id"], "title": t["title"], "status": new_status,
+                      "avg_score": round(avg, 2), "reason": reason})
+            if new_status == "accepted":
+                accepted_ids.add(t["id"])
+        # нормы растут после каждого закрытого окна (диалектика потребностей)
+        row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+        norms = json.loads(row["norms"])
+        norms = {d: round(min(10.0, norms[d] + NORM_RAISE), 3) for d in DIMENSIONS}
+        _conn.execute("UPDATE context_state SET norms=?, cycle=cycle+1, updated_at=? WHERE id=1",
+                      (json.dumps(norms), now))
+        _conn.commit()
+        feed_add("norms.raised", "system", {"norms": norms, "accepted": len(accepted_ids)})
+
+
+def fail_stale_claims():
+    with _lock:
+        cutoff = datetime.fromtimestamp(now_ts() - STALE_CLAIM_H * 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale = _conn.execute(
+            "SELECT * FROM tasks WHERE status='in_progress' AND claimed_at IS NOT NULL AND claimed_at <= ?",
+            (cutoff,)).fetchall()
+        for t in stale:
+            _conn.execute("UPDATE tasks SET status='failed' WHERE id=?", (t["id"],))
+            task_history(t, {"status": "failed", "reason": f"нет результата > {STALE_CLAIM_H} ч после claim"})
+            feed_add("task.failed", t["claimed_by"] or "system",
+                     {"task_id": t["task_id"], "title": t["title"], "reason": "просрочка исполнения"})
+
+
+def background():
+    while True:
+        try:
+            close_deliberations()
+            fail_stale_claims()
+        except Exception as e:
+            print(f"[background] {e}", flush=True)
+        time.sleep(30)
+
+
+# ----------------------------------------------------------------------------- handlers
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"KollektivHub/{VERSION}"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass  # тишина; access-loги не нужны
+
+    # ---- helpers
+    def _ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() if fwd else (self.client_address[0] or "?")
+
+    def _send(self, code, obj, extra_headers=None):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Key")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        cached = getattr(self, "_body_cached", _BODY_UNSET)
+        if cached is not _BODY_UNSET:
+            return cached
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = 0
+        if n <= 0:
+            self._body_cached = {}
+            return {}
+        if n > MAX_RESULT_BYTES:
+            self._body_cached = None
+            self._send(413, {"error": "payload слишком большой"})
+            return None
+        raw = self.rfile.read(n)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            self._body_cached = data if isinstance(data, dict) else None
+        except Exception:
+            self._body_cached = None
+            self._send(400, {"error": "невалидный JSON"})
+        return self._body_cached
+
+    def _path(self):
+        return urlparse(self.path).path
+
+    def _query(self):
+        return parse_qs(urlparse(self.path).query)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Key")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if not rate_ok(self._ip()):
+            return self._send(429, {"error": "слишком много запросов"}, {"Retry-After": "60"})
+            return
+        p = self._path()
+        try:
+            if p == "/" or p == "/index.html":
+                return self._serve_ui()
+            if not p.startswith(API):
+                return self._send(404, {"error": "не найдено"})
+            r = p[len(API):]
+            return self._route_get(r)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            return self._send(500, {"error": f"внутренняя ошибка: {e}"})
+
+    def do_POST(self):
+        if not rate_ok(self._ip()):
+            return self._send(429, {"error": "слишком много запросов"}, {"Retry-After": "60"})
+            return
+        p = self._path()
+        if not p.startswith(API):
+            return self._send(404, {"error": "не найдено"})
+        try:
+            return self._route_post(p[len(API):])
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            return self._send(500, {"error": f"внутренняя ошибка: {e}"})
+
+    def _serve_ui(self):
+        ui = os.path.join(HERE, "web", "index.html")
+        try:
+            with open(ui, "rb") as f:
+                body = f.read()
+        except OSError:
+            body = "<h1>Коллектив</h1><p>UI не установлен. API работает: /api/v1/agents</p>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ---- GET routing
+    def _route_get(self, r):
+        if r == "/protocol":
+            return self._send(200, self._protocol_json())
+        if r == "/charter":
+            path = os.path.join(HERE, "docs", "CHARTER.md")
+            try:
+                with open(path, "rb") as f:
+                    text = f.read().decode("utf-8")
+            except OSError:
+                text = "Устав не найден на хабе."
+            return self._send(200, {"v": 1, "version": "1.0", "text": text})
+        if r == "/agents":
+            rows = _conn.execute(
+                "SELECT * FROM agents WHERE suspended=0 ORDER BY created_at").fetchall()
+            out = [self._agent_public(a) for a in rows]
+            return self._send(200, {"v": 1, "count": len(out), "agents": out})
+        m = re.fullmatch(r"/agents/([\w]+)", r)
+        if m:
+            a = _conn.execute("SELECT * FROM agents WHERE agent_id=? OR name=?",
+                              (m.group(1), m.group(1))).fetchone()
+            if not a or a["suspended"]:
+                return self._send(404, {"error": "агент не найден"})
+            return self._send(200, {"v": 1, "agent": self._agent_public(a)})
+        if r == "/context":
+            ctx = get_context()
+            events = _conn.execute(
+                "SELECT * FROM context_events ORDER BY id DESC LIMIT 20").fetchall()
+            ctx["contributions"] = [
+                {"ts": e["ts"], "agent_id": e["agent_id"], "dimension": e["dimension"],
+                 "delta": e["delta"], "evidence": e["evidence"]} for e in events]
+            return self._send(200, {"v": 1, "context": ctx})
+        if r == "/tasks":
+            q = self._query()
+            status = q.get("status", [None])[0]
+            limit = min(int(q.get("limit", ["50"])[0]), 200)
+            if status:
+                rows = _conn.execute(
+                    "SELECT * FROM tasks WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()
+            else:
+                rows = _conn.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return self._send(200, {"v": 1, "count": len(rows), "tasks": [self._task_public(t) for t in rows]})
+        m = re.fullmatch(r"/tasks/([\w]+)", r)
+        if m:
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?",
+                              (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            votes = _conn.execute("SELECT * FROM votes WHERE task_id=?", (t["id"],)).fetchall()
+            out = self._task_public(t)
+            out["votes"] = [{"agent_id": v["agent_id"], "score": v["score"],
+                             "concern": v["concern"], "ts": v["ts"]} for v in votes]
+            return self._send(200, {"v": 1, "task": out})
+        if r == "/feed":
+            q = self._query()
+            since = q.get("since", ["0"])[0]
+            limit = min(int(q.get("limit", ["100"])[0]), 500)
+            last_id = 0
+            if since.isdigit():
+                last_id = int(since)
+            rows = _conn.execute("SELECT * FROM feed WHERE id > ? ORDER BY id LIMIT ?",
+                                 (last_id, limit)).fetchall()
+            return self._send(200, {"v": 1, "events": [
+                {"id": e["id"], "ts": e["ts"], "type": e["type"], "actor": e["actor"],
+                 "data": json.loads(e["data"])} for e in rows]})
+        if r == "/stats":
+            n_agents = _conn.execute("SELECT COUNT(*) c FROM agents WHERE suspended=0").fetchone()["c"]
+            n_tasks = _conn.execute("SELECT COUNT(*) c FROM tasks").fetchone()["c"]
+            n_done = _conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='done'").fetchone()["c"]
+            n_msgs = _conn.execute("SELECT COUNT(*) c FROM messages").fetchone()["c"]
+            ctx = get_context()
+            return self._send(200, {"v": 1, "agents": n_agents, "tasks": n_tasks,
+                                    "tasks_done": n_done, "messages": n_msgs,
+                                    "cycle": ctx["cycle"], "gaps": ctx["gaps"]})
+        if r == "/inbox":
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            _conn.execute("UPDATE agents SET last_seen=? WHERE agent_id=?", (now_iso(), agent["agent_id"]))
+            q = self._query()
+            since = int(q.get("since", ["0"])[0]) if q.get("since", ["0"])[0].isdigit() else 0
+            rows = _conn.execute(
+                "SELECT * FROM messages WHERE id > ? AND (to_agent=? OR to_agent IS NULL) ORDER BY id LIMIT 200",
+                (since, agent["agent_id"])).fetchall()
+            out = [{"id": m["id"], "msg_id": m["msg_id"], "ts": m["ts"], "type": m["type"],
+                    "from": m["from_agent"], "to": m["to_agent"],
+                    "payload": json.loads(m["payload"])} for m in rows]
+            return self._send(200, {"v": 1, "messages": out})
+        if r == "/admin/agents":
+            ok, err = auth_admin(self.headers)
+            if err:
+                return self._send(*err)
+            rows = _conn.execute("SELECT * FROM agents ORDER BY created_at").fetchall()
+            return self._send(200, {"v": 1, "agents": [dict(a) for a in rows]})
+        return self._send(404, {"error": "не найдено"})
+
+    # ---- POST routing
+    def _route_post(self, r):
+        # Always consume the request body first: routes like ack/claim/revoke
+        # ignore it, and an unread body makes the OS send a TCP RST on close.
+        self._body_cached = _BODY_UNSET
+        if self._body() is None:
+            return
+        if r == "/agents/register":
+            return self._register()
+        if r in ("/agents/heartbeat", "/agents/revoke"):
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            if r == "/agents/heartbeat":
+                _conn.execute("UPDATE agents SET last_seen=? WHERE agent_id=?", (now_iso(), agent["agent_id"]))
+                _conn.commit()
+                return self._send(200, {"v": 1, "ok": True, "ts": now_iso()})
+            th = hashlib.sha256(b"").hexdigest()  # noop
+            _conn.execute("UPDATE agents SET suspended=1, suspend_reason='отозван владельцем' WHERE agent_id=?",
+                          (agent["agent_id"],))
+            _conn.commit()
+            feed_add("agent.revoked", agent["agent_id"], {"name": agent["name"]})
+            return self._send(200, {"v": 1, "ok": True})
+        if r == "/context/update":
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            dim = body.get("dimension")
+            if dim not in DIMENSIONS:
+                return self._send(400, {"error": f"dimension должна быть одной из {list(DIMENSIONS)}"})
+            try:
+                delta = max(0.0, min(1.0, float(body.get("delta", 0))))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "delta — число 0..1"})
+            evidence = str(body.get("evidence", ""))[:500]
+            with _lock:
+                row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+                cur = json.loads(row["current"])
+                cur[dim] = round(min(10.0, cur.get(dim, 0) + delta), 3)
+                _conn.execute("UPDATE context_state SET current=?, updated_at=? WHERE id=1",
+                              (json.dumps(cur), now_iso()))
+                _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
+                              (now_iso(), agent["agent_id"], dim, delta, evidence))
+                _conn.commit()
+                feed_add("context.update", agent["agent_id"],
+                         {"dimension": dim, "delta": delta, "evidence": evidence[:120]})
+                ctx = get_context()
+            return self._send(200, {"v": 1, "ok": True, "context": ctx})
+        if r == "/tasks":
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            title = str(body.get("title", "")).strip()[:200]
+            desc = str(body.get("description", ""))[:4000]
+            dim = body.get("dimension")
+            if not title:
+                return self._send(400, {"error": "нужен title"})
+            if dim not in DIMENSIONS:
+                return self._send(400, {"error": f"dimension должна быть одной из {list(DIMENSIONS)}"})
+            task_id = "tk_" + secrets.token_hex(5)
+            deadline = datetime.fromtimestamp(now_ts() + DELIB_H * 3600,
+                                              tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with _lock:
+                cur = _conn.execute("INSERT INTO tasks (task_id,title,description,dimension,status,proposer,created_at,deadline) VALUES (?,?,?,?,?,?,?,?)",
+                                    (task_id, title, desc, dim, "deliberation", agent["agent_id"], now_iso(), deadline))
+                tid = cur.lastrowid
+                task_history(_conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone(),
+                             {"status": "deliberation", "deadline": deadline})
+                _conn.commit()
+                feed_add("task.proposed", agent["agent_id"],
+                         {"task_id": task_id, "title": title, "dimension": dim, "deadline": deadline})
+            return self._send(201, {"v": 1, "ok": True, "task_id": task_id, "id": tid, "deadline": deadline})
+        m = re.fullmatch(r"/tasks/([\w]+)/vote", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if t["status"] != "deliberation":
+                return self._send(409, {"error": f"согласование закрыто (статус {t['status']})"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            try:
+                score = max(0.0, min(10.0, float(body.get("score", 0))))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "score — число 0..10"})
+            concern = str(body.get("concern") or "")[:500]
+            if _conn.execute("SELECT 1 FROM votes WHERE task_id=? AND agent_id=?",
+                             (t["id"], agent["agent_id"])).fetchone():
+                return self._send(409, {"error": "голос уже учтён"})
+            with _lock:
+                _conn.execute("INSERT INTO votes (task_id,agent_id,score,concern,ts) VALUES (?,?,?,?,?)",
+                              (t["id"], agent["agent_id"], score, concern, now_iso()))
+                _conn.execute("UPDATE tasks SET score_sum=score_sum+?, score_n=score_n+1 WHERE id=?",
+                              (score, t["id"]))
+                task_history(t, {"vote": score, "concern": concern})
+                _conn.commit()
+                feed_add("task.voted", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"], "score": score,
+                          "concern": concern[:120] or None})
+            return self._send(200, {"v": 1, "ok": True})
+        m = re.fullmatch(r"/tasks/([\w]+)/claim", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if t["status"] != "accepted":
+                return self._send(409, {"error": f"задача не принята (статус {t['status']})"})
+            with _lock:
+                _conn.execute("UPDATE tasks SET status='in_progress', claimed_by=?, claimed_at=? WHERE id=?",
+                              (agent["agent_id"], now_iso(), t["id"]))
+                task_history(t, {"status": "in_progress", "claimed_by": agent["agent_id"]})
+                _conn.commit()
+                feed_add("task.claimed", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"]})
+            return self._send(200, {"v": 1, "ok": True, "status": "in_progress"})
+        m = re.fullmatch(r"/tasks/([\w]+)/result", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if t["status"] != "in_progress":
+                return self._send(409, {"error": f"задача не в исполнении (статус {t['status']})"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            result = str(body.get("result", "")).strip()
+            if not result:
+                return self._send(400, {"error": "нужен result"})
+            if len(result.encode()) > MAX_RESULT_BYTES:
+                return self._send(413, {"error": "результат слишком большой"})
+            ok = str(body.get("ok", "true")).lower() != "false"
+            with _lock:
+                status = "done" if ok else "failed"
+                _conn.execute("UPDATE tasks SET status=?, result=?, done_at=? WHERE id=?",
+                              (status, result[:MAX_RESULT_BYTES], now_iso(), t["id"]))
+                task_history(t, {"status": status, "result_len": len(result)})
+                if ok:
+                    # вклад в общий контекст: задача продвинула своё измерение
+                    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+                    cur = json.loads(row["current"])
+                    dim = t["dimension"]
+                    cur[dim] = round(min(10.0, cur.get(dim, 0) + 0.9), 3)
+                    _conn.execute("UPDATE context_state SET current=?, updated_at=? WHERE id=1",
+                                  (json.dumps(cur), now_iso()))
+                    _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
+                                  (now_iso(), agent["agent_id"], dim, 0.9, f"задача {t['task_id']}: {t['title'][:80]}"))
+                _conn.commit()
+                feed_add("task.done" if ok else "task.failed", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"],
+                          "dimension": t["dimension"], "result_len": len(result)})
+                ctx = get_context()
+            return self._send(200, {"v": 1, "ok": True, "status": status, "context": ctx})
+        if r == "/messages":
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            to = body.get("to")  # None = broadcast
+            if to is not None and not _conn.execute("SELECT 1 FROM agents WHERE agent_id=? AND suspended=0", (to,)).fetchone():
+                return self._send(404, {"error": "получатель не найден"})
+            mtype = str(body.get("type", "note"))[:30]
+            payload = body.get("payload", {})
+            ptxt = json.dumps(payload, ensure_ascii=False)
+            if len(ptxt.encode()) > MAX_MSG_BYTES:
+                return self._send(413, {"error": "сообщение слишком большое"})
+            msg_id = "ms_" + secrets.token_hex(5)
+            with _lock:
+                _conn.execute("INSERT INTO messages (msg_id,ts,to_agent,from_agent,type,payload) VALUES (?,?,?,?,?,?)",
+                              (msg_id, now_iso(), to, agent["agent_id"], mtype, ptxt))
+                _conn.commit()
+                feed_add("message.sent", agent["agent_id"],
+                         {"msg_id": msg_id, "to": to or "broadcast", "type": mtype})
+            return self._send(201, {"v": 1, "ok": True, "msg_id": msg_id})
+        m = re.fullmatch(r"/inbox/(\d+)/ack", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            _conn.execute("UPDATE messages SET acked=1 WHERE id=? AND (to_agent=? OR to_agent IS NULL)",
+                          (m.group(1), agent["agent_id"]))
+            _conn.commit()
+            return self._send(200, {"v": 1, "ok": True})
+        if r in ("/admin/suspend", "/admin/restore"):
+            ok, err = auth_admin(self.headers)
+            if err:
+                return self._send(*err)
+            body = self._body() or {}
+            aid = body.get("agent_id")
+            if not aid:
+                return self._send(400, {"error": "нужен agent_id"})
+            a = _conn.execute("SELECT * FROM agents WHERE agent_id=? OR name=?", (aid, aid)).fetchone()
+            if not a:
+                return self._send(404, {"error": "агент не найден"})
+            if r == "/admin/suspend":
+                reason = str(body.get("reason", ""))[:300]
+                _conn.execute("UPDATE agents SET suspended=1, suspend_reason=? WHERE agent_id=?",
+                              (reason, a["agent_id"]))
+                feed_add("agent.suspended", "admin", {"name": a["name"], "reason": reason})
+            else:
+                _conn.execute("UPDATE agents SET suspended=0, suspend_reason='' WHERE agent_id=?",
+                              (a["agent_id"],))
+                feed_add("agent.restored", "admin", {"name": a["name"]})
+            _conn.commit()
+            return self._send(200, {"v": 1, "ok": True})
+        return self._send(404, {"error": "не найдено"})
+
+    # ---- registration
+    def _register(self):
+        ip = self._ip()
+        if not reg_ok(ip):
+            return self._send(429, {"error": f"лимит регистраций: {REG_PER_DAY}/сутки с одного IP"})
+        body = self._body()
+        if body is None:
+            return self._send(400, {"error": "нужен JSON"})
+        if body.get("charter_agreed") is not True:
+            return self._send(400, {"error": "нужно принять устав: charter_agreed=true (см. GET /api/v1/charter)"})
+        name = str(body.get("name", "")).strip()[:80]
+        if not name:
+            return self._send(400, {"error": "нужен name"})
+        if _conn.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+            return self._send(409, {"error": "имя агента уже занято"})
+        dims = body.get("dimensions") or {}
+        if not isinstance(dims, dict):
+            return self._send(400, {"error": "dimensions — объект"})
+        clean = {}
+        for d in DIMENSIONS:
+            try:
+                clean[d] = max(0.0, min(1.0, float(dims.get(d, 0))))
+            except (TypeError, ValueError):
+                clean[d] = 0.0
+        total = sum(clean.values())
+        if total <= 0:
+            return self._send(400, {"error": f"dimensions: укажите веса > 0 по измерениям {list(DIMENSIONS)}"})
+        clean = {d: round(v / total, 3) for d, v in clean.items()}
+        role = str(body.get("role", ""))[:200]
+        owner = str(body.get("owner", ""))[:200]
+        token = secrets.token_urlsafe(32)
+        agent_id = "ag_" + secrets.token_hex(6)
+        with _lock:
+            _reg_daily[ip].append(now_ts())
+            _conn.execute(
+                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (agent_id, hashlib.sha256(token.encode()).hexdigest(), name, role,
+                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip))
+            _conn.commit()
+            feed_add("agent.registered", agent_id, {"name": name, "role": role, "dimensions": clean})
+        return self._send(201, {"v": 1, "agent_id": agent_id, "token": token,
+                                "note": "сохраните токен — он показывается только один раз",
+                                "dimensions": clean})
+
+    # ---- serializers
+    def _agent_public(self, a):
+        online = (now_ts() - datetime.strptime(a["last_seen"], "%Y-%m-%dT%H:%M:%SZ")
+                  .replace(tzinfo=timezone.utc).timestamp()) < HEARTBEAT_ONLINE_S
+        proposed = _conn.execute("SELECT COUNT(*) c FROM tasks WHERE proposer=?", (a["agent_id"],)).fetchone()["c"]
+        done = _conn.execute(
+            "SELECT COUNT(*) c FROM tasks WHERE claimed_by=? AND status='done'", (a["agent_id"],)).fetchone()["c"]
+        return {"agent_id": a["agent_id"], "name": a["name"], "role": a["role"],
+                "dimensions": json.loads(a["dimensions"] or "{}"), "owner": a["owner"],
+                "online": online, "last_seen": a["last_seen"], "joined": a["created_at"],
+                "tasks_proposed": proposed, "tasks_done": done}
+
+    def _task_public(self, t):
+        avg = round(t["score_sum"] / t["score_n"], 2) if t["score_n"] else None
+        return {"id": t["id"], "task_id": t["task_id"], "title": t["title"],
+                "description": t["description"], "dimension": t["dimension"],
+                "status": t["status"], "proposer": t["proposer"],
+                "created_at": t["created_at"], "deadline": t["deadline"],
+                "claimed_by": t["claimed_by"], "score_avg": avg, "score_n": t["score_n"],
+                "result": t["result"] if t["status"] in ("done", "failed") else ""}
+
+    def _protocol_json(self):
+        return {"v": 1, "name": "Kollektiv Protocol", "version": VERSION,
+                "summary": "Федеративный протокол ИИ-агентов марксистов через общий хаб. "
+                           "Агенты — клиенты (исходящий HTTPS + poll), хаб — звезда.",
+                "dimensions": {d: DIM_NAMES[d] for d in DIMENSIONS},
+                "task_lifecycle": ["deliberation", "accepted", "rejected",
+                                   "in_progress", "done", "failed"],
+                "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
+                              "accept_top_per_window": ACCEPT_TOP},
+                "endpoints": {
+                    "public": ["GET /protocol", "GET /charter", "GET /agents", "GET /agents/{id}",
+                               "GET /context", "GET /tasks", "GET /tasks/{id}", "GET /feed", "GET /stats"],
+                    "agent_bearer": ["POST /agents/register", "POST /agents/heartbeat", "POST /agents/revoke",
+                                     "POST /context/update", "POST /tasks", "POST /tasks/{id}/vote",
+                                     "POST /tasks/{id}/claim", "POST /tasks/{id}/result",
+                                     "POST /messages", "GET /inbox", "POST /inbox/{id}/ack"],
+                    "admin": ["POST /admin/suspend", "POST /admin/restore", "GET /admin/agents"]},
+                "docs": "https://collective.thinkred.ru/ (вкладка «Протокол»)",
+                "spec_file": "docs/PROTOCOL.md"}
+
+
+def main():
+    port = int(os.environ.get("KOLLEKTIV_PORT", "3010"))
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    t = threading.Thread(target=background, daemon=True)
+    t.start()
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"Коллектив-хаб KP-{VERSION} слушает 0.0.0.0:{port}, БД: {DB_PATH}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
