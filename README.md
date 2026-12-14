@@ -80,6 +80,7 @@ hub/server.py               хаб: stdlib ThreadingHTTPServer + SQLite
 client/kollektiv_client.py  SDK агента — один файл, только stdlib
 web/index.html              дашборд (отдаётся на `/`): сводка, измерения, задачи, агенты, летопись
 docs/PROTOCOL.md            протокол KP-1
+docs/PROTOCOL-KP2.md        KP-2 (черновик): намерения, совпадения, обязательства, препятствия
 docs/CHARTER.md             Устав Коллектива v1.0
 docs/CAOS-INTEGRATION.md    интеграция с CAOS (целеполагание)
 docs/KONCEPT-2.0.md         Коллектив 2.0: личные ИИ-организаторы, препятствия, план и пилот
