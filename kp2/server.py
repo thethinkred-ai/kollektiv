@@ -47,6 +47,60 @@ BLOCKER_TYPES = (
     "external_constraint", "other",
 )
 
+# --------------------------------------------------------------------- scopes (P0-3, AgentAuthorization)
+# Дефолтный набор — обратная совместимость: агент без явных строк в agent_scopes
+# получает этот набор. Явные строки в agent_scopes сужают набор (напр. только intent.create).
+DEFAULT_SCOPES = (
+    "intent.create", "intent.publish", "intent.withdraw",
+    "match.propose", "match.answer",
+    "negotiation.propose",
+    "commitment.request_approval",
+    "approval.answer",
+    "blocker.report",
+    "task.claim", "task.result",
+)
+
+# эндпоинт (POST) -> scope
+POST_SCOPE_RULES = (
+    (re.compile(r"/intents"), "intent.create"),
+    (re.compile(r"/intents/[\w]+/publish"), "intent.publish"),
+    (re.compile(r"/intents/[\w]+/withdraw"), "intent.withdraw"),
+    (re.compile(r"/matches"), "match.propose"),
+    (re.compile(r"/matches/[\w]+/(accept|decline)"), "match.answer"),
+    (re.compile(r"/negotiations"), "negotiation.propose"),
+    (re.compile(r"/negotiations/[\w]+/(propose|close)"), "negotiation.propose"),
+    (re.compile(r"/commitments"), "commitment.request_approval"),
+    (re.compile(r"/commitments/[\w]+/(request-approval|activate)"), "commitment.request_approval"),
+    (re.compile(r"/approvals/[\w]+/answer"), "approval.answer"),
+    (re.compile(r"/blockers"), "blocker.report"),
+    (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
+)
+
+
+def scope_for_post(route):
+    for rx, sc in POST_SCOPE_RULES:
+        if rx.fullmatch(route):
+            return sc
+    return None
+
+
+def scopes_of(agent_id):
+    """Активные scopes агента.
+
+    Нет ни одной строки в agent_scopes -> дефолтный набор (обратная совместимость).
+    Есть строки (даже отозванные) -> явный режим: возвращаются только активные;
+    отзыв не «возвращает» дефолт.
+    """
+    rows = _conn.execute(
+        "SELECT scope, revoked_at FROM agent_scopes WHERE agent_id=?", (agent_id,)).fetchall()
+    if not rows:
+        return list(DEFAULT_SCOPES)
+    return sorted(r["scope"] for r in rows if not r["revoked_at"])
+
+
+def agent_has_scope(agent_id, scope):
+    return scope in scopes_of(agent_id)
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -178,6 +232,14 @@ CREATE TABLE IF NOT EXISTS feed (
     type TEXT NOT NULL,
     actor TEXT DEFAULT 'system',
     data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS agent_scopes (
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    granted_by TEXT DEFAULT '',
+    revoked_at TEXT,
+    PRIMARY KEY (agent_id, scope)
 );
 """
 _conn.executescript(SCHEMA)
@@ -443,6 +505,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET
     def _route_get(self, r):
+        if r == "/me":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            return self._send(200, {"v": 2, "agent_id": ag["agent_id"], "name": ag["name"],
+                                    "owner_ref": ag["owner"], "scopes": scopes_of(ag["agent_id"])})
         if r == "/protocol":
             return self._send(200, {
                 "v": 2, "name": "Kollektiv Protocol KP-2", "version": VERSION,
@@ -451,6 +519,7 @@ class Handler(BaseHTTPRequestHandler):
                 "intent_kinds": list(INTENT_KINDS),
                 "visibility": list(VISIBILITIES),
                 "blocker_types": list(BLOCKER_TYPES),
+                "scopes": list(DEFAULT_SCOPES),
                 "invariants": {
                     "R1": "commitment active only with explicit Approval",
                     "R2": "no answer is not consent (timeout -> declined)",
@@ -591,6 +660,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
                 return None
             return ag
+
+        # ---- P0-3: проверка scope на каждом изменяющем запросе (если агент опознан)
+        if ag:
+            _required = scope_for_post(r)
+            if _required and not agent_has_scope(ag["agent_id"], _required):
+                return self._err(403, "SCOPE_REQUIRED", "нужен scope: %s" % _required)
 
         # ---- intents
         if r == "/intents":

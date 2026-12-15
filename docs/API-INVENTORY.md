@@ -56,11 +56,18 @@
 Авторизация: `Authorization: Bearer <token>` — токен проверяется **по БД KP-1** (read-only),
 отдельной регистрации нет. `owner` агента используется как `owner_ref` обязательства.
 
+**Scopes (P0-3):** таблица `agent_scopes(agent_id, scope, granted_at, granted_by, revoked_at)`.
+Нет строк у агента → дефолтный набор (`intent.create/publish/withdraw`, `match.propose/answer`,
+`negotiation.propose`, `commitment.request_approval`, `approval.answer`, `blocker.report`,
+`task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
+Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
+
 ### GET
 
 | Путь | Назначение |
 |---|---|
-| `/api/v2/protocol` | версия `2.0-draft`, инварианты R1–R10, типы blocker'ов, defaults |
+| `/api/v2/protocol` | версия `2.0-draft`, инварианты R1–R10, типы blocker'ов, `scopes`, defaults |
+| `/api/v2/me` | агент и его активные scopes: `{agent_id, name, owner_ref, scopes}` (нужен токен) |
 | `/api/v2/stats` | счётчики: intents, matches, negotiations, commitments, blockers |
 | `/api/v2/feed?since=` | события (id > since) |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
