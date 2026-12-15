@@ -62,6 +62,12 @@
 `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
 Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
 
+**Идемпотентность (P0-5):** заголовок `Idempotency-Key` на изменяющих POST. Повтор с тем же
+телом и путём возвращает сохранённый ответ (`2xx`, тот же объект); тот же ключ с другим
+телом/путём → `409 IDEMPOTENCY_CONFLICT`; TTL 24 ч (`KOLLEKTIV_KP2_IDEM_H`). Таблица
+`idempotency(agent_id, key, method, path, body_hash, response_code, response_body, created_at, expires_at)`.
+Без заголовка — поведение как раньше (MVP-период).
+
 ### GET
 
 | Путь | Назначение |

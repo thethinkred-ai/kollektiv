@@ -35,6 +35,7 @@ HUB_DB = os.environ.get("KOLLEKTIV_HUB_DB", os.path.join(HERE, "..", "hub", "dat
 PORT = int(os.environ.get("KOLLEKTIV_KP2_PORT", "3020"))
 APPROVAL_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_H", "72"))
 INTENT_TTL_D = float(os.environ.get("KOLLEKTIV_KP2_INTENT_D", "30"))
+IDEM_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_IDEM_H", "24"))
 
 DIMENSIONS = ("theory", "organization", "technology", "outreach")
 INTENT_KINDS = ("problem", "proposal", "offer", "question", "blocker_report")
@@ -240,6 +241,17 @@ CREATE TABLE IF NOT EXISTS agent_scopes (
     granted_by TEXT DEFAULT '',
     revoked_at TEXT,
     PRIMARY KEY (agent_id, scope)
+);CREATE TABLE IF NOT EXISTS idempotency (
+    agent_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT 'POST',
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    response_code INTEGER NOT NULL,
+    response_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, key)
 );
 """
 _conn.executescript(SCHEMA)
@@ -386,11 +398,19 @@ def expire_intents():
         _conn.commit()
 
 
+def cleanup_idempotency():
+    with _lock:
+        cur = _conn.execute("DELETE FROM idempotency WHERE expires_at <= ?", (now_iso(),))
+        if cur.rowcount:
+            _conn.commit()
+
+
 def background():
     while True:
         try:
             expire_approvals()
             expire_intents()
+            cleanup_idempotency()
         except Exception as e:
             print("[kp2 background]", e, flush=True)
         time.sleep(5)
@@ -453,6 +473,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+        self._maybe_store_idempotent(code, payload)
+
+    def _maybe_store_idempotent(self, code, payload):
+        """P0-5: сохранить ответ под Idempotency-Key (кроме 5xx)."""
+        cap = getattr(self, "_idem_capture", None)
+        if not cap or code >= 500:
+            return
+        agent_id, key, route = cap
+        self._idem_capture = None
+        try:
+            body = self._body() or {}
+            bh = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            _conn.execute(
+                "INSERT OR REPLACE INTO idempotency "
+                "(agent_id,key,method,path,body_hash,response_code,response_body,created_at,expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (agent_id, key, "POST", route, bh, code,
+                 json.dumps(payload, ensure_ascii=False), now_iso(), iso_in_hours(IDEM_TTL_H)))
+            _conn.commit()
+        except Exception as e:
+            print("[kp2 idempotency]", e, flush=True)
+
+    def _body_hash(self):
+        body = self._body() or {}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def _err(self, code, error_code, message):
         return self._send(code, {"error": message, "code": error_code})
@@ -499,7 +544,26 @@ class Handler(BaseHTTPRequestHandler):
             p = self._path()
             if not p.startswith(API):
                 return self._send(404, {"error": "not found"})
-            return self._route_post(p[len(API):])
+            route = p[len(API):]
+            self._idem_capture = None
+            idem_key = (self.headers.get("Idempotency-Key") or "").strip()[:200]
+            if idem_key:
+                ag = self._agent()
+                if ag is not None:
+                    row = _conn.execute("SELECT * FROM idempotency WHERE agent_id=? AND key=?",
+                                        (ag["agent_id"], idem_key)).fetchone()
+                    if row is not None:
+                        if row["expires_at"] <= now_iso():
+                            _conn.execute("DELETE FROM idempotency WHERE agent_id=? AND key=?",
+                                          (ag["agent_id"], idem_key))
+                            _conn.commit()
+                        else:
+                            if row["body_hash"] == self._body_hash() and row["path"] == route:
+                                return self._send(row["response_code"], json.loads(row["response_body"]))
+                            return self._err(409, "IDEMPOTENCY_CONFLICT",
+                                             "Idempotency-Key уже использован с другим запросом")
+                    self._idem_capture = (ag["agent_id"], idem_key, route)
+            return self._route_post(route)
         except Exception as e:
             return self._send(500, {"error": "internal: %s" % e})
 
@@ -532,7 +596,9 @@ class Handler(BaseHTTPRequestHandler):
                     "R9": "result verified by another participant (KP-1/CAOS)",
                     "R10": "human can stop agent any time (withdraw)",
                 },
-                "defaults": {"approval_ttl_h": APPROVAL_TTL_H, "intent_ttl_d": INTENT_TTL_D},
+                "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "defaults": {"approval_ttl_h": APPROVAL_TTL_H, "intent_ttl_d": INTENT_TTL_D,
+                             "idempotency_ttl_h": IDEM_TTL_H},
             })
 
         if r == "/stats":
