@@ -1,0 +1,985 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""KP-2 hub — безопасный отдельный модуль (только stdlib).
+
+Запуск:
+    python kp2/server.py
+Переменные окружения:
+    KOLLEKTIV_KP2_PORT     порт (по умолчанию 3020)
+    KOLLEKTIV_KP2_DB       путь к БД KP-2 (по умолчанию kp2/data/kp2.db)
+    KOLLEKTIV_HUB_DB       путь к БД KP-1 (для проверки токенов агентов; read-only)
+    KOLLEKTIV_KP2_APPROVAL_H  таймаут Approval в часах (по умолчанию 72)
+    KOLLEKTIV_KP2_INTENT_D    срок жизни Intent в днях (по умолчанию 30)
+
+Не трогает KP-1: своя SQLite-БД, свой порт, свои таблицы. Токены берёт из БД KP-1.
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+VERSION = "2.0-draft"
+API = "/api/v2"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DB_PATH = os.environ.get("KOLLEKTIV_KP2_DB", os.path.join(HERE, "data", "kp2.db"))
+HUB_DB = os.environ.get("KOLLEKTIV_HUB_DB", os.path.join(HERE, "..", "hub", "data", "hub.db"))
+PORT = int(os.environ.get("KOLLEKTIV_KP2_PORT", "3020"))
+APPROVAL_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_H", "72"))
+INTENT_TTL_D = float(os.environ.get("KOLLEKTIV_KP2_INTENT_D", "30"))
+
+DIMENSIONS = ("theory", "organization", "technology", "outreach")
+INTENT_KINDS = ("problem", "proposal", "offer", "question", "blocker_report")
+INTENT_STATUSES = ("draft", "published", "matched", "negotiating", "resolved", "withdrawn", "expired")
+VISIBILITIES = ("private", "circle", "public")
+_BODY_UNSET = object()
+BLOCKER_TYPES = (
+    "shared_understanding", "no_consent", "no_executor", "no_competence", "no_time",
+    "no_resources", "no_information", "conflict_of_interest", "coordination_failure",
+    "external_constraint", "other",
+)
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_ts():
+    return time.time()
+
+
+def iso_in_hours(h):
+    return datetime.fromtimestamp(now_ts() + h * 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_in_days(d):
+    return iso_in_hours(d * 24)
+
+
+_lock = threading.Lock()
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+_conn.row_factory = sqlite3.Row
+_conn.execute("PRAGMA journal_mode=WAL")
+_conn.execute("PRAGMA foreign_keys=ON")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id TEXT NOT NULL UNIQUE,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    text TEXT DEFAULT '',
+    dimensions TEXT DEFAULT '{}',
+    visibility TEXT NOT NULL DEFAULT 'private',
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT
+);
+CREATE TABLE IF NOT EXISTS matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'need_offer',
+    score REAL DEFAULT 0,
+    rationale TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    accepted_by TEXT DEFAULT '[]',
+    declined_by TEXT DEFAULT '[]',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS match_intents (
+    match_id TEXT NOT NULL,
+    intent_id TEXT NOT NULL,
+    PRIMARY KEY (match_id, intent_id)
+);
+CREATE TABLE IF NOT EXISTS negotiations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    negotiation_id TEXT NOT NULL UNIQUE,
+    match_id TEXT DEFAULT '',
+    participants TEXT DEFAULT '[]',
+    draft TEXT DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS commitments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    commitment_id TEXT NOT NULL UNIQUE,
+    negotiation_id TEXT DEFAULT '',
+    text TEXT NOT NULL,
+    owner_agent_id TEXT NOT NULL,
+    owner_ref TEXT DEFAULT '',
+    due TEXT,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    approval_id TEXT DEFAULT '',
+    task_id TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    approval_id TEXT NOT NULL UNIQUE,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT,
+    answer_text TEXT DEFAULT '',
+    code_hash TEXT NOT NULL,
+    asked_at TEXT NOT NULL,
+    answered_at TEXT,
+    expires_at TEXT NOT NULL,
+    confirmed_via TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS blockers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    blocker_id TEXT NOT NULL UNIQUE,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    evidence TEXT DEFAULT '',
+    detected_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'detected',
+    history TEXT DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    resolution_id TEXT NOT NULL UNIQUE,
+    blocker_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    requires_human INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    outcome TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    data TEXT DEFAULT '{}'
+);
+"""
+_conn.executescript(SCHEMA)
+_conn.commit()
+
+
+def gen_id(prefix):
+    return prefix + secrets.token_hex(5)
+
+
+def feed_add(type_, actor, data):
+    _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
+                  (now_iso(), type_, actor, json.dumps(data, ensure_ascii=False)))
+    _conn.commit()
+
+
+# --------------------------------------------------------------------- auth (KP-1 DB, read-only)
+def hub_agent(token):
+    """Проверить Bearer-токен по БД KP-1 (read-only). Возвращает row или None."""
+    if not token:
+        return None
+    th = hashlib.sha256(token.encode()).hexdigest()
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % HUB_DB, uri=True, timeout=2)
+        c.row_factory = sqlite3.Row
+        try:
+            row = c.execute(
+                "SELECT agent_id, name, owner, suspended FROM agents WHERE token_hash=?", (th,)
+            ).fetchone()
+        finally:
+            c.close()
+        if row and not row["suspended"]:
+            return row
+    except sqlite3.Error:
+        return None
+    return None
+
+
+# --------------------------------------------------------------------- helpers
+_word = re.compile(r"[а-яёa-z0-9]{4,}")
+
+
+def tokens_of(text):
+    return set(_word.findall((text or "").lower()))
+
+
+def dims_active(d):
+    try:
+        return {k for k, v in json.loads(d or "{}").items() if v}
+    except Exception:
+        return set()
+
+
+def intent_public(it, owner=False):
+    return {
+        "intent_id": it["intent_id"], "kind": it["kind"], "title": it["title"],
+        "text": it["text"] if (owner or it["visibility"] == "public") else "",
+        "dimensions": json.loads(it["dimensions"] or "{}"),
+        "visibility": it["visibility"], "status": it["status"],
+        "agent_id": it["agent_id"], "created_at": it["created_at"],
+        "updated_at": it["updated_at"], "expires_at": it["expires_at"],
+    }
+
+
+def commitment_public(c):
+    return {
+        "commitment_id": c["commitment_id"], "negotiation_id": c["negotiation_id"],
+        "text": c["text"], "owner_agent_id": c["owner_agent_id"], "owner_ref": c["owner_ref"],
+        "due": c["due"], "status": c["status"], "approval_id": c["approval_id"],
+        "task_id": c["task_id"], "created_at": c["created_at"], "updated_at": c["updated_at"],
+    }
+
+
+def blocker_public(b):
+    return {
+        "blocker_id": b["blocker_id"], "subject_type": b["subject_type"], "subject_id": b["subject_id"],
+        "type": b["type"], "summary": b["summary"], "evidence": b["evidence"],
+        "detected_by": b["detected_by"], "status": b["status"],
+        "history": json.loads(b["history"] or "[]"),
+        "created_at": b["created_at"], "updated_at": b["updated_at"],
+    }
+
+
+def approval_public(a):
+    return {
+        "approval_id": a["approval_id"], "subject_type": a["subject_type"],
+        "subject_id": a["subject_id"], "question": a["question"],
+        "answer": a["answer"], "answer_text": a["answer_text"],
+        "asked_at": a["asked_at"], "answered_at": a["answered_at"],
+        "expires_at": a["expires_at"], "confirmed_via": a["confirmed_via"],
+    }
+
+
+def match_public(m):
+    intents = [r["intent_id"] for r in _conn.execute(
+        "SELECT intent_id FROM match_intents WHERE match_id=? ORDER BY intent_id", (m["match_id"],))]
+    return {
+        "match_id": m["match_id"], "intents": intents, "kind": m["kind"], "score": m["score"],
+        "rationale": m["rationale"], "status": m["status"],
+        "accepted_by": json.loads(m["accepted_by"] or "[]"),
+        "declined_by": json.loads(m["declined_by"] or "[]"),
+        "created_by": m["created_by"], "created_at": m["created_at"],
+    }
+
+
+def blocker_touch(bid, event, detail=""):
+    b = _conn.execute("SELECT history FROM blockers WHERE blocker_id=?", (bid,)).fetchone()
+    if not b:
+        return
+    hist = json.loads(b["history"] or "[]")
+    hist.append({"ts": now_iso(), "event": event, "detail": detail})
+    _conn.execute("UPDATE blockers SET history=?, updated_at=? WHERE blocker_id=?",
+                  (json.dumps(hist, ensure_ascii=False), now_iso(), bid))
+
+
+# --------------------------------------------------------------------- timeout / background
+def expire_approvals():
+    with _lock:
+        now = now_iso()
+        rows = _conn.execute(
+            "SELECT * FROM approvals WHERE answer IS NULL AND expires_at <= ?", (now,)).fetchall()
+        for a in rows:
+            _conn.execute("UPDATE approvals SET answer='decline', answer_text=COALESCE(answer_text,'') || ' [timeout: silence is not consent]', answered_at=?, confirmed_via='timeout' WHERE approval_id=?",
+                          (now, a["approval_id"]))
+            if a["subject_type"] == "commitment":
+                _conn.execute("UPDATE commitments SET status='declined', updated_at=? WHERE commitment_id=? AND status='awaiting_approval'",
+                              (now, a["subject_id"]))
+                feed_add("commitment.declined", "system",
+                         {"commitment_id": a["subject_id"], "reason": "approval_timeout"})
+            feed_add("approval.timeout", "system", {"approval_id": a["approval_id"], "subject_id": a["subject_id"]})
+        _conn.commit()
+
+
+def expire_intents():
+    with _lock:
+        now = now_iso()
+        rows = _conn.execute(
+            "SELECT intent_id FROM intents WHERE expires_at IS NOT NULL AND expires_at <= ? AND status IN ('draft','published','matched','negotiating')",
+            (now,)).fetchall()
+        for r in rows:
+            _conn.execute("UPDATE intents SET status='expired', updated_at=? WHERE intent_id=?",
+                          (now, r["intent_id"]))
+            feed_add("intent.expired", "system", {"intent_id": r["intent_id"]})
+        _conn.commit()
+
+
+def background():
+    while True:
+        try:
+            expire_approvals()
+            expire_intents()
+        except Exception as e:
+            print("[kp2 background]", e, flush=True)
+        time.sleep(5)
+
+
+# --------------------------------------------------------------------- matching
+def match_candidates(it):
+    """Эвристика: пересечение активных измерений + слов. Только public+published."""
+    t0 = tokens_of(it["title"] + " " + it["text"])
+    d0 = dims_active(it["dimensions"])
+    others = _conn.execute(
+        "SELECT * FROM intents WHERE intent_id<>? AND visibility='public' AND status IN ('published','matched')",
+        (it["intent_id"],)).fetchall()
+    out = []
+    for o in others:
+        t = tokens_of(o["title"] + " " + o["text"])
+        inter = t0 & t
+        jac = len(inter) / max(1, len(t0 | t))
+        d1 = dims_active(o["dimensions"])
+        dim_score = (len(d0 & d1) / max(1, len(d0 | d1))) if (d0 or d1) else 0.0
+        score = round(0.65 * jac + 0.35 * dim_score, 3)
+        if score < 0.08:
+            continue
+        if {it["kind"], o["kind"]} >= {"problem", "offer"}:
+            kind = "need_offer"
+        elif it["kind"] == o["kind"] == "problem":
+            kind = "same_problem"
+        else:
+            kind = "complement"
+        rationale = "общих слов: %d; измерения: %s" % (
+            len(inter), ", ".join(sorted(d0 & d1)) or "—")
+        out.append({"intent_id": o["intent_id"], "kind": kind, "score": score,
+                    "rationale": rationale, "title": o["title"], "kind_intent": o["kind"]})
+    out.sort(key=lambda x: -x["score"])
+    return out[:20]
+
+
+# --------------------------------------------------------------------- handlers
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KollektivKP2/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---- utils
+    def _path(self):
+        return urlparse(self.path).path
+
+    def _query(self):
+        return parse_qs(urlparse(self.path).query)
+
+    def _send(self, code, payload, headers=None):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _err(self, code, error_code, message):
+        return self._send(code, {"error": message, "code": error_code})
+
+    def _body(self):
+        """Читает тело один раз и кэширует (иначе остаток тела ломает keep-alive)."""
+        cached = getattr(self, "_body_cache", _BODY_UNSET)
+        if cached is not _BODY_UNSET:
+            return cached
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = 0
+        data = {}
+        if n > 0:
+            raw = self.rfile.read(n)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                data = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                data = {}
+        self._body_cache = data
+        return data
+
+    def _agent(self):
+        h = self.headers.get("Authorization", "")
+        if h.startswith("Bearer "):
+            return hub_agent(h[7:].strip())
+        return None
+
+    # ---- routing
+    def do_GET(self):
+        try:
+            p = self._path()
+            if not p.startswith(API):
+                return self._send(404, {"error": "not found"})
+            return self._route_get(p[len(API):])
+        except Exception as e:
+            return self._send(500, {"error": "internal: %s" % e})
+
+    def do_POST(self):
+        try:
+            self._body()  # всегда вычитываем тело (keep-alive)
+            p = self._path()
+            if not p.startswith(API):
+                return self._send(404, {"error": "not found"})
+            return self._route_post(p[len(API):])
+        except Exception as e:
+            return self._send(500, {"error": "internal: %s" % e})
+
+    # ---- GET
+    def _route_get(self, r):
+        if r == "/protocol":
+            return self._send(200, {
+                "v": 2, "name": "Kollektiv Protocol KP-2", "version": VERSION,
+                "summary": "Личные ИИ-организаторы: намерения → совпадения → согласование → обязательства (с подтверждением человека) → препятствия.",
+                "dimensions": {d: d for d in DIMENSIONS},
+                "intent_kinds": list(INTENT_KINDS),
+                "visibility": list(VISIBILITIES),
+                "blocker_types": list(BLOCKER_TYPES),
+                "invariants": {
+                    "R1": "commitment active only with explicit Approval",
+                    "R2": "no answer is not consent (timeout -> declined)",
+                    "R3": "cannot modify another's commitment",
+                    "R4": "blocker must have a type or 'other' + summary>=20",
+                    "R5": "all significant transitions go to feed",
+                    "R6": "private intents are not matched/leaked",
+                    "R7": "no answer != no consent != no capability",
+                    "R8": "classifier is open (other + description)",
+                    "R9": "result verified by another participant (KP-1/CAOS)",
+                    "R10": "human can stop agent any time (withdraw)",
+                },
+                "defaults": {"approval_ttl_h": APPROVAL_TTL_H, "intent_ttl_d": INTENT_TTL_D},
+            })
+
+        if r == "/stats":
+            return self._send(200, {
+                "v": 2,
+                "intents": _conn.execute("SELECT COUNT(*) c FROM intents").fetchone()["c"],
+                "matches": _conn.execute("SELECT COUNT(*) c FROM matches").fetchone()["c"],
+                "negotiations": _conn.execute("SELECT COUNT(*) c FROM negotiations").fetchone()["c"],
+                "commitments": _conn.execute("SELECT COUNT(*) c FROM commitments").fetchone()["c"],
+                "blockers": _conn.execute("SELECT COUNT(*) c FROM blockers").fetchone()["c"],
+            })
+
+        if r == "/feed":
+            q = self._query()
+            since = q.get("since", ["0"])[0]
+            last = int(since) if since.isdigit() else 0
+            rows = _conn.execute("SELECT * FROM feed WHERE id > ? ORDER BY id LIMIT 200", (last,)).fetchall()
+            return self._send(200, {"v": 2, "events": [
+                {"id": e["id"], "ts": e["ts"], "type": e["type"], "actor": e["actor"],
+                 "data": json.loads(e["data"] or "{}")} for e in rows]})
+
+        if r == "/intents":
+            q = self._query()
+            vis = q.get("visibility", ["public"])[0]
+            kind = q.get("kind", [None])[0]
+            sql = "SELECT * FROM intents WHERE visibility=? AND status NOT IN ('withdrawn','draft')"
+            args = [vis]
+            if kind:
+                sql += " AND kind=?"
+                args.append(kind)
+            sql += " ORDER BY id DESC LIMIT 200"
+            rows = _conn.execute(sql, args).fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "intents": [intent_public(x) for x in rows]})
+
+        m = re.fullmatch(r"/intents/([\w]+)", r)
+        if m:
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            ag = self._agent()
+            owner = bool(ag and ag["agent_id"] == it["agent_id"])
+            if (it["visibility"] != "public" or it["status"] == "draft") and not owner:
+                return self._err(403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
+            return self._send(200, {"v": 2, "intent": intent_public(it, owner=owner)})
+
+        m = re.fullmatch(r"/intents/([\w]+)/matches", r)
+        if m:
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            ag = self._agent()
+            if not ag or ag["agent_id"] != it["agent_id"]:
+                return self._err(403, "NOT_OWNER", "только владелец намерения")
+            return self._send(200, {"v": 2, "candidates": match_candidates(it)})
+
+        if r == "/matches":
+            rows = _conn.execute("SELECT * FROM matches ORDER BY id DESC LIMIT 200").fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "matches": [match_public(x) for x in rows]})
+
+        m = re.fullmatch(r"/matches/([\w]+)", r)
+        if m:
+            row = _conn.execute("SELECT * FROM matches WHERE match_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "match не найден")
+            return self._send(200, {"v": 2, "match": match_public(row)})
+
+        m = re.fullmatch(r"/negotiations/([\w]+)", r)
+        if m:
+            row = _conn.execute("SELECT * FROM negotiations WHERE negotiation_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "negotiation не найдена")
+            return self._send(200, {"v": 2, "negotiation": {
+                "negotiation_id": row["negotiation_id"], "match_id": row["match_id"],
+                "participants": json.loads(row["participants"] or "[]"),
+                "draft": json.loads(row["draft"] or "{}"), "status": row["status"],
+                "created_at": row["created_at"], "closed_at": row["closed_at"]}})
+
+        if r == "/commitments":
+            q = self._query()
+            owner = q.get("owner", [None])[0]
+            if owner:
+                rows = _conn.execute("SELECT * FROM commitments WHERE owner_ref=? ORDER BY id DESC LIMIT 200", (owner,)).fetchall()
+            else:
+                rows = _conn.execute("SELECT * FROM commitments ORDER BY id DESC LIMIT 200").fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "commitments": [commitment_public(c) for c in rows]})
+
+        m = re.fullmatch(r"/commitments/([\w]+)", r)
+        if m:
+            row = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            return self._send(200, {"v": 2, "commitment": commitment_public(row)})
+
+        m = re.fullmatch(r"/approvals/([\w]+)", r)
+        if m:
+            row = _conn.execute("SELECT * FROM approvals WHERE approval_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "approval не найден")
+            return self._send(200, {"v": 2, "approval": approval_public(row)})
+
+        if r == "/blockers":
+            rows = _conn.execute("SELECT * FROM blockers ORDER BY id DESC LIMIT 200").fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "blockers": [blocker_public(b) for b in rows]})
+
+        m = re.fullmatch(r"/blockers/([\w]+)", r)
+        if m:
+            row = _conn.execute("SELECT * FROM blockers WHERE blocker_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "blocker не найден")
+            res = _conn.execute("SELECT * FROM resolutions WHERE blocker_id=?", (m.group(1),)).fetchall()
+            out = blocker_public(row)
+            out["resolutions"] = [{"resolution_id": x["resolution_id"], "text": x["text"],
+                                   "requires_human": bool(x["requires_human"]), "status": x["status"],
+                                   "outcome": x["outcome"], "created_at": x["created_at"]} for x in res]
+            return self._send(200, {"v": 2, "blocker": out})
+
+        return self._send(404, {"error": "not found"})
+
+    # ---- POST
+    def _route_post(self, r):
+        ag = self._agent()
+
+        def need_agent():
+            if not ag:
+                self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+                return None
+            return ag
+
+        # ---- intents
+        if r == "/intents":
+            if not need_agent():
+                return
+            b = self._body()
+            kind = b.get("kind")
+            title = str(b.get("title", "")).strip()[:200]
+            text = str(b.get("text", ""))[:4000]
+            vis = b.get("visibility", "private")
+            dims = b.get("dimensions") or {}
+            if kind not in INTENT_KINDS:
+                return self._err(400, "BAD_KIND", "kind ∈ %s" % (INTENT_KINDS,))
+            if not title:
+                return self._err(400, "TITLE_REQUIRED", "нужен title")
+            if vis not in VISIBILITIES:
+                return self._err(400, "BAD_VISIBILITY", "visibility ∈ %s" % (VISIBILITIES,))
+            if not isinstance(dims, dict):
+                dims = {}
+            iid = gen_id("in_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO intents (intent_id,agent_id,kind,title,text,dimensions,visibility,status,created_at,updated_at,expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (iid, ag["agent_id"], kind, title, text, json.dumps(dims, ensure_ascii=False),
+                 vis, "draft", ts, ts, iso_in_days(INTENT_TTL_D)))
+            _conn.commit()
+            feed_add("intent.created", ag["agent_id"], {"intent_id": iid, "kind": kind, "title": title, "visibility": vis})
+            return self._send(201, {"v": 2, "intent_id": iid, "status": "draft"})
+
+        m = re.fullmatch(r"/intents/([\w]+)/publish", r)
+        if m:
+            if not need_agent():
+                return
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_OWNER", "только владелец")
+            if it["status"] != "draft":
+                return self._err(409, "BAD_STATE", "опубликовать можно только draft")
+            _conn.execute("UPDATE intents SET status='published', updated_at=? WHERE intent_id=?", (now_iso(), it["intent_id"]))
+            _conn.commit()
+            feed_add("intent.published", ag["agent_id"], {"intent_id": it["intent_id"], "title": it["title"]})
+            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "published"})
+
+        m = re.fullmatch(r"/intents/([\w]+)/withdraw", r)
+        if m:
+            if not need_agent():
+                return
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_OWNER", "только владелец")
+            _conn.execute("UPDATE intents SET status='withdrawn', updated_at=? WHERE intent_id=?", (now_iso(), it["intent_id"]))
+            _conn.commit()
+            feed_add("intent.withdrawn", ag["agent_id"], {"intent_id": it["intent_id"]})
+            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "withdrawn"})
+
+        # ---- matches
+        if r == "/matches":
+            if not need_agent():
+                return
+            b = self._body()
+            ids = b.get("intents") or []
+            if not isinstance(ids, list) or len(ids) < 2:
+                return self._err(400, "BAD_INTENTS", "нужно минимум 2 intent_id")
+            kind = b.get("kind", "need_offer")
+            try:
+                score = float(b.get("score", 0))
+            except Exception:
+                score = 0.0
+            rationale = str(b.get("rationale", ""))[:1000]
+            rows = []
+            for i in ids:
+                it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (i,)).fetchone()
+                if not it:
+                    return self._err(404, "NOT_FOUND", "intent не найден: %s" % i)
+                rows.append(it)
+            # только участники этих intent могут предложить матч
+            if not any(x["agent_id"] == ag["agent_id"] for x in rows):
+                return self._err(403, "NOT_PARTICIPANT", "матч предлагает участник")
+            mid = gen_id("mt_")
+            _conn.execute(
+                "INSERT INTO matches (match_id,kind,score,rationale,status,accepted_by,declined_by,created_by,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (mid, kind, score, rationale, "proposed", "[]", "[]", ag["agent_id"], now_iso()))
+            for x in rows:
+                _conn.execute("INSERT OR IGNORE INTO match_intents (match_id,intent_id) VALUES (?,?)", (mid, x["intent_id"]))
+            _conn.commit()
+            feed_add("match.created", ag["agent_id"], {"match_id": mid, "intents": ids, "kind": kind, "score": score})
+            return self._send(201, {"v": 2, "match_id": mid, "status": "proposed"})
+
+        m = re.fullmatch(r"/matches/([\w]+)/(accept|decline)", r)
+        if m:
+            if not need_agent():
+                return
+            mid, action = m.group(1), m.group(2)
+            row = _conn.execute("SELECT * FROM matches WHERE match_id=?", (mid,)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "match не найден")
+            parts = _conn.execute(
+                "SELECT i.agent_id FROM match_intents mi JOIN intents i ON i.intent_id=mi.intent_id WHERE mi.match_id=?",
+                (mid,)).fetchall()
+            agents = {x["agent_id"] for x in parts}
+            if ag["agent_id"] not in agents:
+                return self._err(403, "NOT_PARTICIPANT", "не участник совпадения")
+            accepted = set(json.loads(row["accepted_by"] or "[]"))
+            declined = set(json.loads(row["declined_by"] or "[]"))
+            if action == "accept":
+                accepted.add(ag["agent_id"])
+            else:
+                declined.add(ag["agent_id"])
+            status = row["status"]
+            if declined:
+                status = "declined"
+            elif agents and agents <= accepted:
+                status = "accepted"
+            _conn.execute("UPDATE matches SET accepted_by=?, declined_by=?, status=? WHERE match_id=?",
+                          (json.dumps(sorted(accepted)), json.dumps(sorted(declined)), status, mid))
+            _conn.commit()
+            feed_add("match.%s" % ("accepted" if action == "accept" else "declined"),
+                     ag["agent_id"], {"match_id": mid})
+            return self._send(200, {"v": 2, "match_id": mid, "status": status})
+
+        # ---- negotiations
+        if r == "/negotiations":
+            if not need_agent():
+                return
+            b = self._body()
+            mid = b.get("match_id")
+            match = _conn.execute("SELECT * FROM matches WHERE match_id=?", (mid,)).fetchone()
+            if not match:
+                return self._err(404, "NOT_FOUND", "match не найден")
+            if match["status"] != "accepted":
+                return self._err(409, "MATCH_NOT_ACCEPTED", "сначала все участники должны принять совпадение")
+            draft = b.get("draft") or {}
+            if not isinstance(draft, dict):
+                draft = {}
+            nid = gen_id("ng_")
+            parts = sorted({r_["agent_id"] for r_ in _conn.execute(
+                "SELECT i.agent_id FROM match_intents mi JOIN intents i ON i.intent_id=mi.intent_id WHERE mi.match_id=?",
+                (mid,))})
+            _conn.execute(
+                "INSERT INTO negotiations (negotiation_id,match_id,participants,draft,status,created_by,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (nid, mid, json.dumps(parts), json.dumps(draft, ensure_ascii=False), "open", ag["agent_id"], now_iso()))
+            _conn.commit()
+            feed_add("negotiation.opened", ag["agent_id"], {"negotiation_id": nid, "match_id": mid})
+            return self._send(201, {"v": 2, "negotiation_id": nid, "status": "open"})
+
+        m = re.fullmatch(r"/negotiations/([\w]+)/propose", r)
+        if m:
+            if not need_agent():
+                return
+            row = _conn.execute("SELECT * FROM negotiations WHERE negotiation_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "negotiation не найдена")
+            if row["status"] != "open":
+                return self._err(409, "BAD_STATE", "согласование закрыто")
+            b = self._body()
+            text = str(b.get("text", "")).strip()[:2000]
+            if not text:
+                return self._err(400, "TEXT_REQUIRED", "нужен text")
+            draft = json.loads(row["draft"] or "{}")
+            draft.setdefault("proposals", []).append(
+                {"ts": now_iso(), "agent_id": ag["agent_id"], "text": text})
+            _conn.execute("UPDATE negotiations SET draft=? WHERE negotiation_id=?",
+                          (json.dumps(draft, ensure_ascii=False), row["negotiation_id"]))
+            _conn.commit()
+            feed_add("negotiation.proposed", ag["agent_id"], {"negotiation_id": row["negotiation_id"]})
+            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "proposals": len(draft["proposals"])})
+
+        m = re.fullmatch(r"/negotiations/([\w]+)/close", r)
+        if m:
+            if not need_agent():
+                return
+            row = _conn.execute("SELECT * FROM negotiations WHERE negotiation_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "negotiation не найдена")
+            b = self._body()
+            status = b.get("status", "converged")
+            if status not in ("converged", "failed", "withdrawn"):
+                return self._err(400, "BAD_STATUS", "status ∈ converged|failed|withdrawn")
+            _conn.execute("UPDATE negotiations SET status=?, closed_at=? WHERE negotiation_id=?",
+                          (status, now_iso(), row["negotiation_id"]))
+            _conn.commit()
+            feed_add("negotiation.closed", ag["agent_id"], {"negotiation_id": row["negotiation_id"], "status": status})
+            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "status": status})
+
+        # ---- commitments
+        if r == "/commitments":
+            if not need_agent():
+                return
+            b = self._body()
+            text = str(b.get("text", "")).strip()[:2000]
+            if not text:
+                return self._err(400, "TEXT_REQUIRED", "нужен text")
+            cid = gen_id("cm_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO commitments (commitment_id,negotiation_id,text,owner_agent_id,owner_ref,due,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (cid, str(b.get("negotiation_id", ""))[:40], text, ag["agent_id"],
+                 ag["owner"] or ag["name"] or ag["agent_id"], b.get("due"), "proposed", ts, ts))
+            _conn.commit()
+            feed_add("commitment.created", ag["agent_id"], {"commitment_id": cid, "text": text[:120]})
+            return self._send(201, {"v": 2, "commitment_id": cid, "status": "proposed"})
+
+        m = re.fullmatch(r"/commitments/([\w]+)/request-approval", r)
+        if m:
+            if not need_agent():
+                return
+            c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not c:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            if c["owner_agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_COMMITMENT_OWNER", "чужое обязательство")
+            if c["status"] != "proposed":
+                return self._err(409, "BAD_STATE", "approval запрашивается только из proposed")
+            b = self._body()
+            question = str(b.get("question") or ("Подтвердите обязательство: " + c["text"]))[:500]
+            code = "%06d" % secrets.randbelow(1000000)
+            aid = gen_id("ap_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO approvals (approval_id,subject_type,subject_id,question,answer,code_hash,asked_at,expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (aid, "commitment", c["commitment_id"], question, None,
+                 hashlib.sha256(code.encode()).hexdigest(), ts, iso_in_hours(APPROVAL_TTL_H)))
+            _conn.execute("UPDATE commitments SET status='awaiting_approval', approval_id=?, updated_at=? WHERE commitment_id=?",
+                          (aid, ts, c["commitment_id"]))
+            _conn.commit()
+            feed_add("commitment.approval_requested", ag["agent_id"], {"commitment_id": c["commitment_id"], "approval_id": aid})
+            return self._send(201, {"v": 2, "approval_id": aid, "commitment_id": c["commitment_id"],
+                                    "status": "awaiting_approval", "code": code,
+                                    "note": "покажите код человеку; он вводит его при ответе approve"})
+
+        m = re.fullmatch(r"/commitments/([\w]+)/activate", r)
+        if m:
+            if not need_agent():
+                return
+            c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not c:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            if c["status"] != "approved":
+                return self._err(409, "APPROVAL_REQUIRED", "активировать можно только approved")
+            _conn.execute("UPDATE commitments SET status='active', updated_at=? WHERE commitment_id=?",
+                          (now_iso(), c["commitment_id"]))
+            _conn.commit()
+            feed_add("commitment.activated", ag["agent_id"], {"commitment_id": c["commitment_id"]})
+            return self._send(200, {"v": 2, "commitment_id": c["commitment_id"], "status": "active"})
+
+        # ---- approvals
+        m = re.fullmatch(r"/approvals/([\w]+)/answer", r)
+        if m:
+            if not need_agent():
+                return
+            a = _conn.execute("SELECT * FROM approvals WHERE approval_id=?", (m.group(1),)).fetchone()
+            if not a:
+                return self._err(404, "NOT_FOUND", "approval не найден")
+            if a["answer"] is not None:
+                return self._err(409, "ALREADY_ANSWERED", "уже отвечено")
+            b = self._body()
+            answer = b.get("answer")
+            code = str(b.get("code", ""))
+            if answer not in ("approve", "decline", "modify"):
+                return self._err(400, "BAD_ANSWER", "answer ∈ approve|decline|modify")
+            if answer == "approve" and hashlib.sha256(code.encode()).hexdigest() != a["code_hash"]:
+                return self._err(403, "BAD_APPROVAL_CODE", "неверный код подтверждения")
+            now = now_iso()
+            _conn.execute(
+                "UPDATE approvals SET answer=?, answer_text=?, answered_at=?, confirmed_via='agent-relay' WHERE approval_id=?",
+                (answer, str(b.get("text", ""))[:1000], now, a["approval_id"]))
+            if a["subject_type"] == "commitment":
+                new_status = {"approve": "approved", "decline": "declined", "modify": "proposed"}[answer]
+                _conn.execute("UPDATE commitments SET status=?, updated_at=? WHERE commitment_id=?",
+                              (new_status, now, a["subject_id"]))
+                feed_add("commitment.%s" % new_status, ag["agent_id"], {"commitment_id": a["subject_id"], "answer": answer})
+            _conn.commit()
+            return self._send(200, {"v": 2, "approval_id": a["approval_id"], "answer": answer})
+
+        # ---- blockers
+        if r == "/blockers":
+            if not need_agent():
+                return
+            b = self._body()
+            stype = b.get("subject_type")
+            sid = str(b.get("subject_id", ""))[:60]
+            typ = b.get("type")
+            summary = str(b.get("summary", "")).strip()[:1000]
+            evidence = str(b.get("evidence", ""))[:2000]
+            if stype not in ("intent", "negotiation", "commitment", "task"):
+                return self._err(400, "BAD_SUBJECT_TYPE", "subject_type ∈ intent|negotiation|commitment|task")
+            if typ not in BLOCKER_TYPES:
+                return self._err(400, "BLOCKER_TYPE_REQUIRED", "type ∈ %s" % (BLOCKER_TYPES,))
+            if typ == "other" and len(summary) < 20:
+                return self._err(400, "BLOCKER_SUMMARY_TOO_SHORT", "для other нужен summary >= 20 символов")
+            bid = gen_id("bl_")
+            ts = now_iso()
+            hist = [{"ts": ts, "event": "detected", "detail": typ}]
+            _conn.execute(
+                "INSERT INTO blockers (blocker_id,subject_type,subject_id,type,summary,evidence,detected_by,status,history,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (bid, stype, sid, typ, summary, evidence, ag["agent_id"], "detected",
+                 json.dumps(hist, ensure_ascii=False), ts, ts))
+            _conn.commit()
+            feed_add("blocker.detected", ag["agent_id"], {"blocker_id": bid, "type": typ, "summary": summary[:120]})
+            return self._send(201, {"v": 2, "blocker_id": bid, "status": "detected"})
+
+        m = re.fullmatch(r"/blockers/([\w]+)/classify", r)
+        if m:
+            if not need_agent():
+                return
+            b0 = _conn.execute("SELECT * FROM blockers WHERE blocker_id=?", (m.group(1),)).fetchone()
+            if not b0:
+                return self._err(404, "NOT_FOUND", "blocker не найден")
+            b = self._body()
+            typ = b.get("type", b0["type"])
+            summary = str(b.get("summary", b0["summary"]))[:1000]
+            if typ not in BLOCKER_TYPES:
+                return self._err(400, "BLOCKER_TYPE_REQUIRED", "неизвестный type")
+            _conn.execute("UPDATE blockers SET type=?, summary=?, status='classified', updated_at=? WHERE blocker_id=?",
+                          (typ, summary, now_iso(), b0["blocker_id"]))
+            blocker_touch(b0["blocker_id"], "classified", typ)
+            _conn.commit()
+            feed_add("blocker.classified", ag["agent_id"], {"blocker_id": b0["blocker_id"], "type": typ})
+            return self._send(200, {"v": 2, "blocker_id": b0["blocker_id"], "status": "classified", "type": typ})
+
+        m = re.fullmatch(r"/blockers/([\w]+)/resolutions", r)
+        if m:
+            if not need_agent():
+                return
+            b0 = _conn.execute("SELECT * FROM blockers WHERE blocker_id=?", (m.group(1),)).fetchone()
+            if not b0:
+                return self._err(404, "NOT_FOUND", "blocker не найден")
+            b = self._body()
+            text = str(b.get("text", "")).strip()[:2000]
+            if not text:
+                return self._err(400, "TEXT_REQUIRED", "нужен text")
+            rid = gen_id("rs_")
+            _conn.execute(
+                "INSERT INTO resolutions (resolution_id,blocker_id,text,requires_human,status,created_at) VALUES (?,?,?,?,?,?)",
+                (rid, b0["blocker_id"], text, 1 if b.get("requires_human") else 0, "proposed", now_iso()))
+            if b0["status"] in ("detected", "classified"):
+                _conn.execute("UPDATE blockers SET status='proposed', updated_at=? WHERE blocker_id=?",
+                              (now_iso(), b0["blocker_id"]))
+            blocker_touch(b0["blocker_id"], "resolution.proposed", text[:120])
+            _conn.commit()
+            feed_add("blocker.resolution_proposed", ag["agent_id"],
+                     {"blocker_id": b0["blocker_id"], "resolution_id": rid,
+                      "requires_human": bool(b.get("requires_human"))})
+            return self._send(201, {"v": 2, "resolution_id": rid, "status": "proposed"})
+
+        m = re.fullmatch(r"/blockers/([\w]+)/resolve", r)
+        if m:
+            if not need_agent():
+                return
+            b0 = _conn.execute("SELECT * FROM blockers WHERE blocker_id=?", (m.group(1),)).fetchone()
+            if not b0:
+                return self._err(404, "NOT_FOUND", "blocker не найден")
+            b = self._body()
+            outcome = str(b.get("outcome", ""))[:2000]
+            ok = bool(b.get("resolved"))
+            new_status = "resolved" if ok else "unresolved"
+            _conn.execute("UPDATE blockers SET status=?, updated_at=? WHERE blocker_id=?",
+                          (new_status, now_iso(), b0["blocker_id"]))
+            if b.get("resolution_id"):
+                _conn.execute("UPDATE resolutions SET status=?, outcome=? WHERE resolution_id=?",
+                              ("applied" if ok else "rejected", outcome, b["resolution_id"]))
+            blocker_touch(b0["blocker_id"], new_status, outcome[:120])
+            _conn.commit()
+            feed_add("blocker.%s" % new_status, ag["agent_id"],
+                     {"blocker_id": b0["blocker_id"], "outcome": outcome[:120]})
+            return self._send(200, {"v": 2, "blocker_id": b0["blocker_id"], "status": new_status})
+
+        return self._send(404, {"error": "not found"})
+
+
+def main():
+    threading.Thread(target=background, daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print("KP-2 hub %s слушает 127.0.0.1:%d, БД: %s, KP-1 DB: %s" % (VERSION, PORT, DB_PATH, HUB_DB), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
