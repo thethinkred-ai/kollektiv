@@ -19,6 +19,12 @@ jobs:
             integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
             agent/first_cycle.py deploy/hoster_dns.py
 
+      - name: KP-1 integrity tests (P0-1 claim race, P0-2 result ownership)
+        run: python tests/test_kp1_integrity.py
+
+      - name: KP-2 e2e
+        run: python kp2/test_mvp.py
+
       - name: Hub smoke test
         run: |
           mkdir -p /tmp/kollektiv

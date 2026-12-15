@@ -59,7 +59,9 @@ OVERSIGHT = _read_oversight()
 DELIB_H = float(os.environ.get("KOLLEKTIV_DELIB_H", "24"))
 
 # ----------------------------------------------------------------------------- storage
-_lock = threading.Lock()
+# P0-1: RLock — запросы сериализуются целиком (одно sqlite-соединение на потоки,
+# иначе параллельные запросы смешивают результаты; см. KNOWN-LIMITATIONS L5)
+_lock = threading.RLock()
 _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
@@ -373,12 +375,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         p = self._path()
         try:
-            if p == "/" or p == "/index.html":
-                return self._serve_ui()
-            if not p.startswith(API):
-                return self._send(404, {"error": "не найдено"})
-            r = p[len(API):]
-            return self._route_get(r)
+            with _lock:
+                if p == "/" or p == "/index.html":
+                    return self._serve_ui()
+                if not p.startswith(API):
+                    return self._send(404, {"error": "не найдено"})
+                r = p[len(API):]
+                return self._route_get(r)
         except Exception as e:
             import traceback; traceback.print_exc()
             return self._send(500, {"error": f"внутренняя ошибка: {e}"})
@@ -391,7 +394,8 @@ class Handler(BaseHTTPRequestHandler):
         if not p.startswith(API):
             return self._send(404, {"error": "не найдено"})
         try:
-            return self._route_post(p[len(API):])
+            with _lock:
+                return self._route_post(p[len(API):])
         except Exception as e:
             import traceback; traceback.print_exc()
             return self._send(500, {"error": f"внутренняя ошибка: {e}"})
@@ -627,8 +631,16 @@ class Handler(BaseHTTPRequestHandler):
             if t["status"] != "accepted":
                 return self._send(409, {"error": f"задача не принята (статус {t['status']})"})
             with _lock:
-                _conn.execute("UPDATE tasks SET status='in_progress', claimed_by=?, claimed_at=? WHERE id=?",
-                              (agent["agent_id"], now_iso(), t["id"]))
+                # P0-1: условие по статусу внутри UPDATE (иначе два агента читают
+                # accepted до _lock и оба «выигрывают» claim — TOCTOU)
+                cur = _conn.execute(
+                    "UPDATE tasks SET status='in_progress', claimed_by=?, claimed_at=? "
+                    "WHERE id=? AND status='accepted'",
+                    (agent["agent_id"], now_iso(), t["id"]))
+                if cur.rowcount != 1:
+                    _conn.rollback()
+                    fresh = _conn.execute("SELECT status FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                    return self._send(409, {"error": f"задача уже взята (статус {fresh['status'] if fresh else '?'})"})
                 task_history(t, {"status": "in_progress", "claimed_by": agent["agent_id"]})
                 _conn.commit()
                 feed_add("task.claimed", agent["agent_id"],
@@ -644,6 +656,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "задача не найдена"})
             if t["status"] != "in_progress":
                 return self._send(409, {"error": f"задача не в исполнении (статус {t['status']})"})
+            if t["claimed_by"] != agent["agent_id"]:
+                return self._send(403, {"error": "результат может сдать только тот, кто взял задачу"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "нужен JSON"})
