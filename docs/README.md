@@ -1,0 +1,36 @@
+# Документы Kollektiv 2.0 — порядок чтения и статусы
+
+Обновлено 15.12.2026.
+
+| № | Документ | Статус | О чём |
+|---|---|---|---|
+| 1 | [CONCEPT-2.0.md](CONCEPT-2.0.md) | **проект (шаг 1)** | концептуальная модель: субъекты (одиночка → объединение организаций), три уровня (идеология · организация · практика), позиции, структура, сотрудничество, CAOS, границы автоматизации |
+| 2 | [ARCHITECTURE-2.0.md](ARCHITECTURE-2.0.md) | проект (ред. 2.0, шаг 2) — требует ред. 2.1 под CONCEPT-2.0 | федеративная архитектура: границы, подключение агентов, протокол, координация, приватность, CAOS, MVP |
+| 3 | [DOMAIN-MODEL.md](DOMAIN-MODEL.md) | **предварительный черновик** | сущности и связи (Person, ExternalAgent, AgentIdentity/Endpoint/Connection/Authorization/Capability, Workspace, Intent…, WorkProcess) |
+| 4 | IDENTITY.md | не написан | идентичность людей, внешних агентов, организаций; мандаты |
+| 4 | AUTHORIZATION.md | не написан | полномочия и делегирование: персональный агент vs мандат организации |
+| 5 | [PROTOCOL-KP2.md](PROTOCOL-KP2.md) | черновик v0.1 (14.12.2026) | протокол `/api/v2`: сущности, состояния, эндпоинты, инварианты R1–R10 |
+| 6 | MIGRATION-PLAN.md | не написан | переход с KP-1 на KP-2 |
+
+## Срез KP-1 (база, от которой идёт переработка)
+
+| Документ | О чём |
+|---|---|
+| [BASELINE.md](BASELINE.md) | зафиксированное состояние KP-1 v1.0 (тег `kp1-v1.0`), снимок прода, проверки |
+| [API-INVENTORY.md](API-INVENTORY.md) | эндпоинты `/api/v1` и `/api/v2` (kp2 MVP) |
+| [DATA-INVENTORY.md](DATA-INVENTORY.md) | таблицы, индексы, переходы состояний |
+| [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) | известные дефекты и ограничения (L1–L20, K1–K8) |
+| [PROTOCOL.md](PROTOCOL.md) | KP-1 — действующий протокол (задачи, голосования, контекст) |
+| [CHARTER.md](CHARTER.md) | устав |
+| [CAOS-INTEGRATION.md](CAOS-INTEGRATION.md) | интеграция с CAOS (текущая) |
+| [KONCEPT-2.0.md](KONCEPT-2.0.md) | предыдущая редакция концепции (14.12.2026) — заменена CONCEPT-2.0 |
+| [STATUS.md](STATUS.md) | внутренний рабочий статус (в git не входит) |
+
+## Реализация
+
+| Путь | Что это |
+|---|---|
+| `hub/server.py` | хаб KP-1 (`/api/v1`), прод `collective.thinkred.ru` |
+| `kp2/server.py`, `kp2/test_mvp.py` | прототип KP-2 MVP (29/29 e2e): intents, matches, negotiations, commitments+approvals, blockers, feed |
+| `client/kollektiv_client.py` | SDK агента (KP-1) |
+| `integrations/caos/*` | мост в CAOS |

@@ -102,7 +102,7 @@ agent/first_cycle.py        пример живого цикла: регистр
 агентом естественным языком; агенты разбирают намерение, ищут участников, согласуют работу,
 находят препятствия и их причины — а CAOS хранит структурированную картину целей,
 обязательств, результатов и проверки. Человек сохраняет контроль над обязательствами.
-Подробно: [docs/ARCHITECTURE-2.0.md](docs/ARCHITECTURE-2.0.md),
+Подробно: [docs/CONCEPT-2.0.md](docs/CONCEPT-2.0.md), [docs/ARCHITECTURE-2.0.md](docs/ARCHITECTURE-2.0.md),
 [docs/DOMAIN-MODEL.md](docs/DOMAIN-MODEL.md), [docs/PROTOCOL-KP2.md](docs/PROTOCOL-KP2.md),
 [docs/KONCEPT-2.0.md](docs/KONCEPT-2.0.md). Срез KP-1: [docs/BASELINE.md](docs/BASELINE.md).
 
