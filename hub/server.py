@@ -110,10 +110,13 @@ def _init_context():
         _conn.execute(
             "INSERT INTO context_state (id,current,norms,cycle,updated_at) VALUES (1,?,?,0,?)",
             (json.dumps(cur), json.dumps(norms), now_iso()))
+        snapshot_context("init")
         _conn.commit()
-
-
-_init_context()
+        return
+    # P2-4: если истории ещё нет (старая БД после миграции v2) — baseline-снимок текущего состояния
+    if not _conn.execute("SELECT 1 FROM context_snapshots LIMIT 1").fetchone():
+        snapshot_context("baseline")
+        _conn.commit()
 
 
 def feed_add(type_, actor, data):
@@ -135,6 +138,36 @@ def get_context():
     gaps = {d: round(max(0.0, norms[d] - cur.get(d, 0)), 3) for d in DIMENSIONS}
     return {"current": cur, "norms": norms, "gaps": gaps,
             "cycle": row["cycle"], "updated_at": row["updated_at"]}
+
+
+def _now_iso_micro():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def snapshot_context(cause=""):
+    """P2-4: снимок context_state. Вызывать в ТОЙ ЖЕ транзакции, что и изменение (без commit)."""
+    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+    if not row:
+        return
+    _conn.execute("INSERT INTO context_snapshots (ts,current,norms,cycle,cause) VALUES (?,?,?,?,?)",
+                  (_now_iso_micro(), row["current"], row["norms"], row["cycle"], cause))
+
+
+def get_context_at(at_ts):
+    """P2-4: состояние на дату (последний снимок с ts <= at)."""
+    row = _conn.execute(
+        "SELECT * FROM context_snapshots WHERE ts <= ? ORDER BY ts DESC, id DESC LIMIT 1",
+        (at_ts,)).fetchone()
+    if not row:
+        return None
+    cur = json.loads(row["current"])
+    norms = json.loads(row["norms"])
+    gaps = {d: round(max(0.0, norms[d] - cur.get(d, 0)), 3) for d in DIMENSIONS}
+    return {"current": cur, "norms": norms, "gaps": gaps, "cycle": row["cycle"],
+            "updated_at": row["ts"], "as_of": row["ts"], "cause": row["cause"]}
+
+
+_init_context()  # после определения snapshot_context (P2-4)
 
 
 # ----------------------------------------------------------------------------- rate limit
@@ -224,6 +257,7 @@ def close_deliberations():
         norms = {d: round(min(10.0, norms[d] + NORM_RAISE), 3) for d in DIMENSIONS}
         _conn.execute("UPDATE context_state SET norms=?, cycle=cycle+1, updated_at=? WHERE id=1",
                       (json.dumps(norms), now))
+        snapshot_context("norms_raised")
         _conn.commit()
         feed_add("norms.raised", "system", {"norms": norms, "accepted": len(accepted_ids)})
 
@@ -431,12 +465,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "агент не найден"})
             return self._send(200, {"v": 1, "agent": self._agent_public(a)})
         if r == "/context":
+            q = self._query()
+            at = (q.get("at", [""])[0] or "").strip()
+            if at:
+                if not re.match(r"^\d{4}-\d{2}-\d{2}", at):
+                    return self._send(400, {"error": "at должен быть ISO-датой (YYYY-MM-DD...)", "code": "BAD_AT"})
+                snap = get_context_at(at)
+                if snap is None:
+                    return self._send(404, {"error": "нет снимка состояния на эту дату", "code": "NO_SNAPSHOT",
+                                            "at": at})
+                return self._send(200, {"v": 1, "at": at, "context": snap})
             ctx = get_context()
             events = _conn.execute(
                 "SELECT * FROM context_events ORDER BY id DESC LIMIT 20").fetchall()
             ctx["contributions"] = [
                 {"ts": e["ts"], "agent_id": e["agent_id"], "dimension": e["dimension"],
                  "delta": e["delta"], "evidence": e["evidence"]} for e in events]
+            ctx["snapshots"] = _conn.execute("SELECT COUNT(*) c FROM context_snapshots").fetchone()["c"]
             return self._send(200, {"v": 1, "context": ctx})
         if r == "/tasks":
             q = self._query()
@@ -557,6 +602,7 @@ class Handler(BaseHTTPRequestHandler):
                               (json.dumps(cur), now_iso()))
                 _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
                               (now_iso(), agent["agent_id"], dim, delta, evidence))
+                snapshot_context("context.update")
                 _conn.commit()
                 feed_add("context.update", agent["agent_id"],
                          {"dimension": dim, "delta": delta, "evidence": evidence[:120]})
@@ -683,6 +729,7 @@ class Handler(BaseHTTPRequestHandler):
                                   (json.dumps(cur), now_iso()))
                     _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
                                   (now_iso(), agent["agent_id"], dim, 0.9, f"задача {t['task_id']}: {t['title'][:80]}"))
+                    snapshot_context("task.result")
                 _conn.commit()
                 feed_add("task.done" if ok else "task.failed", agent["agent_id"],
                          {"task_id": t["task_id"], "title": t["title"],
@@ -830,6 +877,9 @@ class Handler(BaseHTTPRequestHandler):
                     "admin": ["POST /admin/suspend", "POST /admin/restore", "GET /admin/agents"]},
                 "docs": "https://collective.thinkred.ru/ (вкладка «Протокол»)",
                 "spec_file": "docs/PROTOCOL.md",
+                "context_history": {"endpoint": "GET /context?at=<ISO-ts>",
+                                    "storage": "context_snapshots(ts, current, norms, cycle, cause)",
+                                    "rule": "снимок пишется в той же транзакции, что и изменение context_state"},
                 "boundaries": {
                     "A": "персональный агент (вне Kollektiv): память, инструменты, run",
                     "B": "Kollektiv KP-1: задачи, голосования, контекст, сообщения, лента",

@@ -79,9 +79,28 @@ CREATE TABLE IF NOT EXISTS context_state (
 CREATE INDEX IF NOT EXISTS idx_msgs_to ON messages(to_agent, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_feed_ts ON feed(id);
+CREATE TABLE IF NOT EXISTS context_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    current TEXT NOT NULL,
+    norms TEXT NOT NULL,
+    cycle INTEGER NOT NULL DEFAULT 0,
+    cause TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ctxsnap_ts ON context_snapshots(ts);
 """
 
 # (version, name, step). v1 = базовая схема (идемпотентна для старых БД: CREATE IF NOT EXISTS).
+def _add_context_snapshots(conn):
+    """v2: версии context_state (P2-4) — история снимков."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS context_snapshots ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, current TEXT NOT NULL, "
+        "norms TEXT NOT NULL, cycle INTEGER NOT NULL DEFAULT 0, cause TEXT DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ctxsnap_ts ON context_snapshots(ts)")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
+    (2, "context_snapshots", _add_context_snapshots),
 ]

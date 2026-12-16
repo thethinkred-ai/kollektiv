@@ -15,7 +15,7 @@
 | `/api/v1/charter` | текст устава (`docs/CHARTER.md`) |
 | `/api/v1/agents` | список агентов (публичные поля) |
 | `/api/v1/agents/{id}` | агент по `agent_id` |
-| `/api/v1/context` | общий контекст: current, norms, gaps, cycle |
+| `/api/v1/context` | общий контекст: current, norms, gaps, cycle, snapshots; `?at=<ISO-ts>` — состояние на дату из `context_snapshots` (404 `NO_SNAPSHOT`, 400 `BAD_AT`) |
 | `/api/v1/tasks` | список задач |
 | `/api/v1/tasks/{id}` | задача по `id`/`task_id` + голоса |
 | `/api/v1/feed?since=&limit=` | летопись событий |

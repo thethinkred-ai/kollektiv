@@ -83,11 +83,11 @@ def main():
     # ---------- unit: in-memory
     c = sqlite3.connect(":memory:")
     prev, now, applied = apply_migrations(c, kp1.MIGRATIONS)
-    check("kp1: пустая БД -> применён v1", prev == 0 and now == 1 and applied == [1], f"{prev} {now} {applied}")
+    check("kp1: пустая БД -> применены v1..v2", prev == 0 and now == 2 and applied == [1, 2], f"{prev} {now} {applied}")
     t = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     check("kp1: таблицы созданы (agents, tasks)", "agents" in t and "tasks" in t, str(t)[:200])
     prev, now, applied = apply_migrations(c, kp1.MIGRATIONS)
-    check("kp1: повторный запуск -> no-op", applied == [] and now == 1, f"{prev} {now} {applied}")
+    check("kp1: повторный запуск -> no-op", applied == [] and now == 2, f"{prev} {now} {applied}")
     c.close()
 
     c = sqlite3.connect(":memory:")
@@ -145,14 +145,14 @@ def main():
             print("hub did not start"); return 1
         st, _ = get(HUB + "/api/v1/stats")
         check("hub: старт на свежей БД", st == 200, str(st))
-        check("hub: schema_version = [1]", versions(hub_db) == [1], str(versions(hub_db)))
+        check("hub: schema_version = [1, 2]", versions(hub_db) == [1, 2], str(versions(hub_db)))
         procs[0].terminate(); procs[0].wait(timeout=5)
 
         env = dict(os.environ, KOLLEKTIV_PORT=str(HUB_PORT), KOLLEKTIV_DB=hub_db, PYTHONIOENCODING="utf-8")
         procs[0] = subprocess.Popen([sys.executable, HUB_SERVER], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         check("hub: повторный старт (миграции no-op)", wait_port(HUB_PORT) and get(HUB + "/api/v1/stats")[0] == 200)
-        check("hub: schema_version не изменился", versions(hub_db) == [1], str(versions(hub_db)))
+        check("hub: schema_version не изменился", versions(hub_db) == [1, 2], str(versions(hub_db)))
         procs[0].terminate(); procs[0].wait(timeout=5)
 
         env2 = dict(os.environ, KOLLEKTIV_KP2_PORT=str(KP2_PORT), KOLLEKTIV_KP2_DB=kp2_db,

@@ -29,6 +29,9 @@ jobs:
       - name: KP-1 hardening (P1-8)
         run: python tests/test_kp1_hardening.py
 
+      - name: KP-1 context history (P2-4)
+        run: python tests/test_kp1_context_history.py
+
       - name: KP-2 rate limit (P1-9)
         run: python tests/test_kp2_ratelimit.py
 
