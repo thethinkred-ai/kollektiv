@@ -60,7 +60,7 @@
 **Scopes (P0-3):** таблица `agent_scopes(agent_id, scope, granted_at, granted_by, revoked_at)`.
 Нет строк у агента → дефолтный набор (`intent.create/publish/withdraw`, `match.propose/answer`,
 `negotiation.propose`, `commitment.request_approval`, `approval.answer`, `blocker.report`,
-`inbox.ack`, `circle.manage`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
+`inbox.ack`, `circle.manage`, `verification.submit`, `evaluation.submit`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
 Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
 
 **Идемпотентность (P0-5):** заголовок `Idempotency-Key` на изменяющих POST. Повтор с тем же
@@ -129,6 +129,13 @@ circle — только член круга; private/draft — владелец)
 `POST /api/v2/commitments` принимает необязательный `basis`; `POST .../activate` требует непустой `scope`
 (иначе `409 SCOPE_REQUIRED`) — нельзя утвердить обязательство без автора/основания/области.
 
+**Verification и EvaluationRecord (P2-5):** таблицы `verifications` (`subject_type/subject_id, verified_by, verdict, evidence, note, ts`)
+и `evaluations` (`subject_ref, kind, criteria_ref, verdict, evidence_refs, evaluator, note, ts`) — миграция kp2 v6. Субъекты:
+`commitment|intent|negotiation|blocker` (ref `<type>:<id>`). `verification.submit` / `evaluation.submit`; события
+`verification.created` / `evaluation.created` в ленте; автору уходит уведомление в inbox. Оценка отделена от проверки
+(разные виды: техническая/содержательная/процессная).
+
+
 
 ### GET
 
@@ -143,6 +150,8 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` | ContextPacket (Bearer): минимальный пакет связанных сущностей `{items:[{type, ref, version, text, source, trust}], truncated, generated_at, bytes, count}`; `subject` ∈ intent/match/negotiation/commitment/approval/blocker; private/draft intent — только владельцу (иначе 403 `VISIBILITY_VIOLATION`) |
+| `/api/v2/verifications?subject=<type>:<id>` | список проверок (`verification_id, subject, verdict, verified_by, evidence, note, ts`) |
+| `/api/v2/evaluations?subject=<type>:<id>` | список оценок (`evaluation_id, subject, kind, criteria_ref, verdict, evidence_refs[], evaluator, note, ts`) |
 | `/api/v2/circles` | круги агента: `[{circle_id, role, added_at, members[]}]` (Bearer) |
 | `/api/v2/circles/{id}/members` (POST) | `{agent_id, action: add\|remove}` — состав круга; не-член → 403 `NOT_CIRCLE_MEMBER`; первый участник становится `owner`; scope `circle.manage` |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
@@ -175,6 +184,9 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/blockers/{id}/resolutions` | предложить решение (`text, requires_human`) |
 | `/api/v2/blockers/{id}/resolve` | `outcome, resolved` (+`resolution_id`) |
 | `/api/v2/inbox/{id}/ack` | подтвердить получение своего уведомления (`acked=1`); чужое → 403 |
+| `/api/v2/verifications` | проверка результата: `{subject: "<type>:<id>", verdict: confirmed|refuted|inconclusive, evidence, note}`; самопроверка → 403 `SELF_VERIFICATION`; commitment — только участник согласования (`403 NOT_PARTICIPANT`); scope `verification.submit` |
+| `/api/v2/commitments/{id}/verify` | алиас: subject = `commitment:<id>` |
+| `/api/v2/evaluations` | оценка: `{subject, kind: technical|content|process, verdict: pass|fail|partial, criteria_ref, evidence_refs[], note}`; `kind` обязателен (`400 KIND_REQUIRED`); scope `evaluation.submit` |
 
 ### Коды ошибок KP-2
 

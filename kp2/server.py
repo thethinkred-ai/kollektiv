@@ -80,6 +80,7 @@ DEFAULT_SCOPES = (
     "blocker.report",
     "inbox.ack",
     "circle.manage",
+    "verification.submit", "evaluation.submit",
     "task.claim", "task.result",
 )
 
@@ -99,6 +100,9 @@ POST_SCOPE_RULES = (
     (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
     (re.compile(r"/inbox/[\w]+/ack"), "inbox.ack"),
     (re.compile(r"/circles/[\w-]+/members"), "circle.manage"),
+    (re.compile(r"/verifications"), "verification.submit"),
+    (re.compile(r"/commitments/[\w]+/verify"), "verification.submit"),
+    (re.compile(r"/evaluations"), "evaluation.submit"),
 )
 
 
@@ -290,6 +294,31 @@ def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
     _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
                   (aid, ts, type_, actor or "system", json.dumps(public_refs(d), ensure_ascii=False)))
     _conn.commit()
+
+
+# --------------------------------------------------------------------- verification / evaluation (P2-5)
+_VERIFY_SUBJECTS = {"commitment": ("commitments", "commitment_id", "owner_agent_id"),
+                    "intent": ("intents", "intent_id", "agent_id"),
+                    "negotiation": ("negotiations", "negotiation_id", "created_by"),
+                    "blocker": ("blockers", "blocker_id", "detected_by")}
+VERIFY_VERDICTS = ("confirmed", "refuted", "inconclusive")
+EVAL_KINDS = ("technical", "content", "process")
+EVAL_VERDICTS = ("pass", "fail", "partial")
+
+
+def resolve_subject(ref):
+    """'<type>:<id>' -> (kind, id, row, author_agent_id) или None."""
+    if not isinstance(ref, str) or ":" not in ref:
+        return None
+    kind, sid = ref.split(":", 1)
+    kind, sid = kind.strip(), sid.strip()
+    if kind not in _VERIFY_SUBJECTS or not sid:
+        return None
+    tname, col, author_col = _VERIFY_SUBJECTS[kind]
+    row = _conn.execute("SELECT * FROM %s WHERE %s=?" % (tname, col), (sid,)).fetchone()
+    if not row:
+        return None
+    return kind, sid, row, row[author_col]
 
 
 # --------------------------------------------------------------------- context packet (P2-1)
@@ -1152,6 +1181,15 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "verification": {"endpoints": ["POST /api/v2/verifications", "POST /api/v2/commitments/{id}/verify",
+                                               "GET /api/v2/verifications?subject=<type>:<id>"],
+                                 "verdicts": list(VERIFY_VERDICTS),
+                                 "rule": "самопроверка запрещена (403 SELF_VERIFICATION); commitment — только участник согласования (403 NOT_PARTICIPANT)",
+                                 "scope": "verification.submit"},
+                "evaluations": {"endpoints": ["POST /api/v2/evaluations", "GET /api/v2/evaluations?subject=<type>:<id>"],
+                                "kinds": list(EVAL_KINDS), "verdicts": list(EVAL_VERDICTS),
+                                "rule": "kind обязателен (400 KIND_REQUIRED); оценка отдельная от проверки",
+                                "scope": "evaluation.submit"},
                 "state_axes": {"fields": list(STATE_AXIS_FIELDS),
                                "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
                                "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
@@ -1227,6 +1265,40 @@ class Handler(BaseHTTPRequestHandler):
                             "correlation_id": e["correlation_id"], "request_id": e["request_id"],
                             "refs": public_refs(d)})
             return self._send(200, {"v": 2, "count": len(out), "events": out})
+
+        if r == "/verifications":
+            q = self._query()
+            ref = (q.get("subject", [""])[0] or "").strip()
+            if ref and ":" in ref:
+                st_, sid_ = ref.split(":", 1)
+                rows = _conn.execute("SELECT * FROM verifications WHERE subject_type=? AND subject_id=? "
+                                     "ORDER BY id DESC LIMIT 200", (st_.strip(), sid_.strip())).fetchall()
+            else:
+                rows = _conn.execute("SELECT * FROM verifications ORDER BY id DESC LIMIT 200").fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "verifications": [
+                {"verification_id": x["verification_id"], "subject": "%s:%s" % (x["subject_type"], x["subject_id"]),
+                 "verdict": x["verdict"], "verified_by": x["verified_by"], "evidence": x["evidence"],
+                 "note": x["note"], "ts": x["ts"], "content_trust": TRUST_UNTRUSTED} for x in rows]})
+
+        if r == "/evaluations":
+            q = self._query()
+            ref = (q.get("subject", [""])[0] or "").strip()
+            if ref:
+                rows = _conn.execute("SELECT * FROM evaluations WHERE subject_ref=? ORDER BY id DESC LIMIT 200",
+                                     (ref,)).fetchall()
+            else:
+                rows = _conn.execute("SELECT * FROM evaluations ORDER BY id DESC LIMIT 200").fetchall()
+            out = []
+            for x in rows:
+                try:
+                    er = json.loads(x["evidence_refs"] or "[]")
+                except Exception:
+                    er = []
+                out.append({"evaluation_id": x["evaluation_id"], "subject": x["subject_ref"], "kind": x["kind"],
+                            "criteria_ref": x["criteria_ref"], "verdict": x["verdict"], "evidence_refs": er,
+                            "evaluator": x["evaluator"], "note": x["note"], "ts": x["ts"],
+                            "content_trust": TRUST_UNTRUSTED})
+            return self._send(200, {"v": 2, "count": len(out), "evaluations": out})
 
         if r == "/intents":
             q = self._query()
@@ -1424,6 +1496,81 @@ class Handler(BaseHTTPRequestHandler):
             _conn.commit()
             feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
             return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
+
+        # ---- verifications / evaluations (P2-5)
+        m = re.fullmatch(r"/commitments/([\w]+)/verify", r) or re.fullmatch(r"/verifications", r)
+        if m:
+            if not need_agent():
+                return
+            b = self._body() or {}
+            ref = ("commitment:%s" % m.group(1)) if m.lastindex else str(b.get("subject", "")).strip()
+            subj = resolve_subject(ref)
+            if not subj:
+                return self._err(400, "BAD_SUBJECT",
+                                 "subject=<type>:<id> (commitment|intent|negotiation|blocker)")
+            kind_, sid_, row_, author = subj
+            verdict = str(b.get("verdict", "")).strip()
+            if verdict not in VERIFY_VERDICTS:
+                return self._err(400, "BAD_VERDICT", "verdict ∈ %s" % (VERIFY_VERDICTS,))
+            if author == ag["agent_id"]:
+                return self._err(403, "SELF_VERIFICATION", "автор не может проверить сам себя")
+            if kind_ == "commitment" and row_["negotiation_id"]:
+                ng = _conn.execute("SELECT participants FROM negotiations WHERE negotiation_id=?",
+                                   (row_["negotiation_id"],)).fetchone()
+                if ng and ag["agent_id"] not in json.loads(ng["participants"] or "[]"):
+                    return self._err(403, "NOT_PARTICIPANT", "верифицирует участник согласования")
+            vid = gen_id("vf_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO verifications (verification_id,subject_type,subject_id,verified_by,verdict,evidence,note,ts) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (vid, kind_, sid_, ag["agent_id"], verdict, str(b.get("evidence", ""))[:2000],
+                 str(b.get("note", ""))[:1000], ts))
+            _conn.commit()
+            feed_add("verification.created", ag["agent_id"],
+                     {"verification_id": vid, "subject_id": sid_, "subject_type": kind_, "verdict": verdict})
+            outbox_notify([author], "verification.created",
+                          {"verification_id": vid, "subject": "%s:%s" % (kind_, sid_), "verdict": verdict},
+                          ref=vid)
+            return self._send(201, {"v": 2, "verification_id": vid,
+                                    "subject": "%s:%s" % (kind_, sid_), "verdict": verdict,
+                                    "verified_by": ag["agent_id"]})
+
+        if r == "/evaluations":
+            if not need_agent():
+                return
+            b = self._body() or {}
+            ref = str(b.get("subject", "")).strip()
+            subj = resolve_subject(ref)
+            if not subj:
+                return self._err(400, "BAD_SUBJECT",
+                                 "subject=<type>:<id> (commitment|intent|negotiation|blocker)")
+            kind_, sid_, row_, author = subj
+            ekind = str(b.get("kind", "")).strip()
+            if not ekind:
+                return self._err(400, "KIND_REQUIRED", "kind обязателен: %s" % (EVAL_KINDS,))
+            if ekind not in EVAL_KINDS:
+                return self._err(400, "BAD_KIND", "kind ∈ %s" % (EVAL_KINDS,))
+            verdict = str(b.get("verdict", "")).strip()
+            if verdict not in EVAL_VERDICTS:
+                return self._err(400, "BAD_VERDICT", "verdict ∈ %s" % (EVAL_VERDICTS,))
+            erefs = b.get("evidence_refs") or []
+            if not isinstance(erefs, list):
+                erefs = [str(erefs)]
+            erefs = [str(x)[:200] for x in erefs][:20]
+            eid = gen_id("ev_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO evaluations (evaluation_id,subject_ref,kind,criteria_ref,verdict,evidence_refs,evaluator,note,ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (eid, "%s:%s" % (kind_, sid_), ekind, str(b.get("criteria_ref", ""))[:300],
+                 verdict, json.dumps(erefs, ensure_ascii=False), ag["agent_id"],
+                 str(b.get("note", ""))[:1000], ts))
+            _conn.commit()
+            feed_add("evaluation.created", ag["agent_id"],
+                     {"evaluation_id": eid, "subject_id": sid_, "kind": ekind, "verdict": verdict})
+            return self._send(201, {"v": 2, "evaluation_id": eid, "subject": "%s:%s" % (kind_, sid_),
+                                    "kind": ekind, "verdict": verdict, "evaluator": ag["agent_id"]})
 
         # ---- intents
         if r == "/intents":

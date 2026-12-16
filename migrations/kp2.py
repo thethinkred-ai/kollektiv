@@ -178,6 +178,29 @@ CREATE TABLE IF NOT EXISTS audit_event (
     request_id TEXT DEFAULT '',
     data TEXT DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    verification_id TEXT NOT NULL UNIQUE,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    verified_by TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    evidence TEXT DEFAULT '',
+    note TEXT DEFAULT '',
+    ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    evaluation_id TEXT NOT NULL UNIQUE,
+    subject_ref TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    criteria_ref TEXT DEFAULT '',
+    verdict TEXT NOT NULL,
+    evidence_refs TEXT DEFAULT '[]',
+    evaluator TEXT NOT NULL,
+    note TEXT DEFAULT '',
+    ts TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS public_feed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL,
@@ -266,10 +289,30 @@ def _add_state_axes(conn):
             conn.execute("ALTER TABLE %s ADD COLUMN meta TEXT DEFAULT ''" % t)
 
 
+_VERIFY_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS verifications ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, verification_id TEXT NOT NULL UNIQUE, "
+    "subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, verified_by TEXT NOT NULL, "
+    "verdict TEXT NOT NULL, evidence TEXT DEFAULT '', note TEXT DEFAULT '', ts TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS evaluations ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, evaluation_id TEXT NOT NULL UNIQUE, "
+    "subject_ref TEXT NOT NULL, kind TEXT NOT NULL, criteria_ref TEXT DEFAULT '', "
+    "verdict TEXT NOT NULL, evidence_refs TEXT DEFAULT '[]', evaluator TEXT NOT NULL, "
+    "note TEXT DEFAULT '', ts TEXT NOT NULL)",
+)
+
+
+def _add_verify_eval(conn):
+    """v6: независимая проверка и раздельная оценка (P2-5)."""
+    for sql in _VERIFY_SCHEMA:
+        conn.execute(sql)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
     (3, "audit_public_feed", _migrate_feed),
     (4, "circles", _add_circles),
     (5, "state_axes", _add_state_axes),
+    (6, "verification_evaluation", _add_verify_eval),
 ]
