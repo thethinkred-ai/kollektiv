@@ -28,6 +28,9 @@ jobs:
       - name: KP-2 idempotency (P0-5)
         run: python tests/test_kp2_idempotency.py
 
+      - name: KP-2 trust labels (P0-4)
+        run: python tests/test_kp2_trust.py
+
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 

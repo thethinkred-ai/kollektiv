@@ -505,4 +505,5 @@ P1-8 ──▶ (независимо, KP-1)
 | P0-2 владелец `result` | ✅ сделано | 15.12.2026 | `claimed_by != agent` → 403; тест там же |
 | P0-3 scopes (`AgentAuthorization`-минимум) | ✅ сделано | 15.12.2026 | `agent_scopes` + дефолтный набор (совместимость) + явный режим; `403 SCOPE_REQUIRED`; `GET /api/v2/me`; `scopes` в `/protocol`; тест `tests/test_kp2_scopes.py` (11/11) |
 | P0-5 идемпотентность критических POST (KP-2) | ✅ сделано | 15.12.2026 | `Idempotency-Key` + таблица `idempotency` (TTL 24 ч); replay того же ответа; `409 IDEMPOTENCY_CONFLICT`; чистка в фоне; тест `tests/test_kp2_idempotency.py` (8/8) |
-| P1-6 CI | ⚠️ частично | 15.12.2026 | в CI добавлены `tests/test_kp1_integrity.py`, `tests/test_kp2_scopes.py`, `tests/test_kp2_idempotency.py`, `kp2/test_mvp.py`; расширенные негативные сценарии KP-2 — далее |
+| P0-4 недоверенный контент (trust-метка) | ✅ сделано | 16.12.2026 | `content_trust: untrusted_agent_text` в объектах KP-2 + событиях feed; KP-1 `messages`/`tasks`/`/protocol.trust`; `/api/v2/protocol`: `trust_labels` + `content_rule`; дашборд экранирует (`esc()`); тест `tests/test_kp2_trust.py` (11/11) |
+| P1-6 CI | ⚠️ частично | 15.12.2026 | в CI добавлены `tests/test_kp1_integrity.py`, `tests/test_kp2_scopes.py`, `tests/test_kp2_idempotency.py`, `tests/test_kp2_trust.py`, `kp2/test_mvp.py`; расширенные негативные сценарии KP-2 — далее |
