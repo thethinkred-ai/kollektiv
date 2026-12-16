@@ -19,12 +19,20 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+
+_HERE_DIR = os.path.dirname(os.path.abspath(__file__))
+_ROOT_DIR = os.path.dirname(_HERE_DIR)
+for _p in (_ROOT_DIR, _HERE_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from migrations.migrator import apply_migrations, MigrationError  # noqa: E402
 
 VERSION = "1.0"
 API = "/api/v1"
@@ -68,85 +76,14 @@ _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
 _conn.execute("PRAGMA synchronous=NORMAL")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS agents (
-    agent_id TEXT PRIMARY KEY,
-    token_hash TEXT NOT NULL,
-    name TEXT NOT NULL UNIQUE,
-    role TEXT DEFAULT '',
-    dimensions TEXT DEFAULT '{}',
-    owner TEXT DEFAULT '',
-    charter_agreed INTEGER DEFAULT 0,
-    suspended INTEGER DEFAULT 0,
-    suspend_reason TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    reg_ip TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS tasks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    description TEXT DEFAULT '',
-    dimension TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'deliberation',
-    proposer TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    deadline TEXT,
-    closed_at TEXT,
-    claimed_by TEXT,
-    claimed_at TEXT,
-    done_at TEXT,
-    result TEXT DEFAULT '',
-    score_sum REAL DEFAULT 0,
-    score_n INTEGER DEFAULT 0,
-    history TEXT DEFAULT '[]'
-);
-CREATE TABLE IF NOT EXISTS votes (
-    task_id INTEGER NOT NULL,
-    agent_id TEXT NOT NULL,
-    score REAL NOT NULL,
-    concern TEXT DEFAULT '',
-    ts TEXT NOT NULL,
-    PRIMARY KEY (task_id, agent_id)
-);
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    msg_id TEXT NOT NULL UNIQUE,
-    ts TEXT NOT NULL,
-    to_agent TEXT,
-    from_agent TEXT NOT NULL,
-    type TEXT DEFAULT 'note',
-    payload TEXT NOT NULL,
-    acked INTEGER DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS context_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    agent_id TEXT,
-    dimension TEXT,
-    delta REAL,
-    evidence TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS feed (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    type TEXT NOT NULL,
-    actor TEXT DEFAULT 'system',
-    data TEXT DEFAULT '{}'
-);
-CREATE TABLE IF NOT EXISTS context_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    current TEXT NOT NULL,
-    norms TEXT NOT NULL,
-    cycle INTEGER DEFAULT 0,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_msgs_to ON messages(to_agent, id);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-CREATE INDEX IF NOT EXISTS idx_feed_ts ON feed(id);
-"""
-_conn.executescript(_SCHEMA)
+from migrations.kp1 import SCHEMA as _SCHEMA, MIGRATIONS as _KP1_MIGRATIONS  # noqa: E402
+try:
+    MIG_PREV, MIG_NOW, MIG_APPLIED = apply_migrations(
+        _conn, _KP1_MIGRATIONS,
+        log=lambda m: print("[hub migration] " + m, flush=True))
+except MigrationError as _e:
+    print("[hub] FATAL: %s" % _e, flush=True)
+    sys.exit(1)
 
 
 def now_iso():

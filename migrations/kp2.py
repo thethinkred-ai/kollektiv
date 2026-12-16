@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Схема и миграции KP-2."""
+import json
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id TEXT NOT NULL UNIQUE,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    text TEXT DEFAULT '',
+    dimensions TEXT DEFAULT '{}',
+    visibility TEXT NOT NULL DEFAULT 'private',
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'need_offer',
+    score REAL DEFAULT 0,
+    rationale TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    accepted_by TEXT DEFAULT '[]',
+    declined_by TEXT DEFAULT '[]',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS match_intents (
+    match_id TEXT NOT NULL,
+    intent_id TEXT NOT NULL,
+    PRIMARY KEY (match_id, intent_id)
+);
+CREATE TABLE IF NOT EXISTS negotiations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    negotiation_id TEXT NOT NULL UNIQUE,
+    match_id TEXT DEFAULT '',
+    participants TEXT DEFAULT '[]',
+    draft TEXT DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS commitments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    commitment_id TEXT NOT NULL UNIQUE,
+    negotiation_id TEXT DEFAULT '',
+    text TEXT NOT NULL,
+    owner_agent_id TEXT NOT NULL,
+    owner_ref TEXT DEFAULT '',
+    due TEXT,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    approval_id TEXT DEFAULT '',
+    task_id TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    approval_id TEXT NOT NULL UNIQUE,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT,
+    answer_text TEXT DEFAULT '',
+    code_hash TEXT NOT NULL,
+    asked_at TEXT NOT NULL,
+    answered_at TEXT,
+    expires_at TEXT NOT NULL,
+    confirmed_via TEXT DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS blockers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    blocker_id TEXT NOT NULL UNIQUE,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    evidence TEXT DEFAULT '',
+    detected_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'detected',
+    history TEXT DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    resolution_id TEXT NOT NULL UNIQUE,
+    blocker_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    requires_human INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    outcome TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS agent_scopes (
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    granted_by TEXT DEFAULT '',
+    revoked_at TEXT,
+    PRIMARY KEY (agent_id, scope)
+);CREATE TABLE IF NOT EXISTS idempotency (
+    agent_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT 'POST',
+    path TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    response_code INTEGER NOT NULL,
+    response_body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, key)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_agent TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    ref TEXT DEFAULT '',
+    attempts INTEGER DEFAULT 0,
+    next_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    outbox_id INTEGER UNIQUE,
+    to_agent TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    acked INTEGER DEFAULT 0,
+    acked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_to ON inbox(to_agent, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_at);
+CREATE TABLE IF NOT EXISTS audit_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor_agent TEXT DEFAULT 'system',
+    on_behalf_of TEXT DEFAULT '',
+    subject_ref TEXT DEFAULT '',
+    subject_version INTEGER,
+    layer TEXT DEFAULT 'kollektiv',
+    correlation_id TEXT DEFAULT '',
+    request_id TEXT DEFAULT '',
+    data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS public_feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    refs TEXT DEFAULT '{}'
+);
+"""
+
+_VERSIONED_TABLES = ("intents", "matches", "negotiations", "commitments", "approvals", "blockers")
+_PUBLIC_ENUM_KEYS = ("kind", "visibility", "status", "type", "answer", "requires_human",
+                     "score", "avg_score")
+_SUBJECT_KEYS = ("intent_id", "match_id", "negotiation_id", "commitment_id", "approval_id",
+                 "blocker_id", "resolution_id", "task_id", "subject_id")
+
+
+def _public_refs(data):
+    """Проекция события для публичной ленты: только id/refs и enum-ы, без текстов."""
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if k == "request_id" or k.endswith("_id") or k == "intents" or k in _PUBLIC_ENUM_KEYS:
+            out[k] = v
+    return out
+
+
+def _add_versions(conn):
+    """v2: колонка version (P1-5) существующим таблицам."""
+    for t in _VERSIONED_TABLES:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % t).fetchall()]
+        if cols and "version" not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN version INTEGER NOT NULL DEFAULT 1" % t)
+
+
+def _migrate_feed(conn):
+    """v3: перенос старой таблицы feed -> audit_event + public_feed (P1-4)."""
+    has_feed = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed'").fetchone()
+    if not has_feed:
+        return
+    n_old = conn.execute("SELECT COUNT(*) FROM feed").fetchone()[0]
+    n_new = conn.execute("SELECT COUNT(*) FROM public_feed").fetchone()[0]
+    if not n_old or n_new:
+        return
+    for r in conn.execute("SELECT ts, type, actor, data FROM feed ORDER BY id").fetchall():
+        ts_, type_, actor_, raw = r[0], r[1], r[2], r[3]
+        try:
+            d = json.loads(raw or "{}")
+        except Exception:
+            d = {}
+        if not isinstance(d, dict):
+            d = {"value": d}
+        rid = d.get("request_id", "")
+        subj = ""
+        for k in _SUBJECT_KEYS:
+            if d.get(k):
+                subj = "%s:%s" % (k[:-3], d[k])
+                break
+        cur = conn.execute(
+            "INSERT INTO audit_event (ts, type, actor_agent, on_behalf_of, subject_ref, layer, "
+            "correlation_id, request_id, data) VALUES (?,?,?,?,?,?,?,?,?)",
+            (ts_, type_, actor_ or "system", "", subj, "kollektiv", rid, rid,
+             json.dumps(d, ensure_ascii=False)))
+        conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
+                     (cur.lastrowid, ts_, type_, actor_ or "system",
+                      json.dumps(_public_refs(d), ensure_ascii=False)))
+
+MIGRATIONS = [
+    (1, "base", SCHEMA),
+    (2, "object_versions", _add_versions),
+    (3, "audit_public_feed", _migrate_feed),
+]

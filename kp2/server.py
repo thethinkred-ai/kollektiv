@@ -26,6 +26,13 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+_HERE_DIR = os.path.dirname(os.path.abspath(__file__))
+_ROOT_DIR = os.path.dirname(_HERE_DIR)
+for _p in (_ROOT_DIR, _HERE_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from migrations.migrator import apply_migrations, MigrationError  # noqa: E402
+
 VERSION = "2.0-draft"
 API = "/api/v2"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -185,181 +192,14 @@ _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
 _conn.execute("PRAGMA foreign_keys=ON")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS intents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    intent_id TEXT NOT NULL UNIQUE,
-    agent_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    text TEXT DEFAULT '',
-    dimensions TEXT DEFAULT '{}',
-    visibility TEXT NOT NULL DEFAULT 'private',
-    status TEXT NOT NULL DEFAULT 'draft',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    expires_at TEXT,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS matches (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL DEFAULT 'need_offer',
-    score REAL DEFAULT 0,
-    rationale TEXT DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'proposed',
-    accepted_by TEXT DEFAULT '[]',
-    declined_by TEXT DEFAULT '[]',
-    created_by TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS match_intents (
-    match_id TEXT NOT NULL,
-    intent_id TEXT NOT NULL,
-    PRIMARY KEY (match_id, intent_id)
-);
-CREATE TABLE IF NOT EXISTS negotiations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    negotiation_id TEXT NOT NULL UNIQUE,
-    match_id TEXT DEFAULT '',
-    participants TEXT DEFAULT '[]',
-    draft TEXT DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'open',
-    created_by TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    closed_at TEXT,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS commitments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    commitment_id TEXT NOT NULL UNIQUE,
-    negotiation_id TEXT DEFAULT '',
-    text TEXT NOT NULL,
-    owner_agent_id TEXT NOT NULL,
-    owner_ref TEXT DEFAULT '',
-    due TEXT,
-    status TEXT NOT NULL DEFAULT 'proposed',
-    approval_id TEXT DEFAULT '',
-    task_id TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS approvals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    approval_id TEXT NOT NULL UNIQUE,
-    subject_type TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    question TEXT NOT NULL,
-    answer TEXT,
-    answer_text TEXT DEFAULT '',
-    code_hash TEXT NOT NULL,
-    asked_at TEXT NOT NULL,
-    answered_at TEXT,
-    expires_at TEXT NOT NULL,
-    confirmed_via TEXT DEFAULT '',
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS blockers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    blocker_id TEXT NOT NULL UNIQUE,
-    subject_type TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    type TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    evidence TEXT DEFAULT '',
-    detected_by TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'detected',
-    history TEXT DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS resolutions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    resolution_id TEXT NOT NULL UNIQUE,
-    blocker_id TEXT NOT NULL,
-    text TEXT NOT NULL,
-    requires_human INTEGER DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'proposed',
-    outcome TEXT DEFAULT '',
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS feed (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    type TEXT NOT NULL,
-    actor TEXT DEFAULT 'system',
-    data TEXT DEFAULT '{}'
-);
-CREATE TABLE IF NOT EXISTS agent_scopes (
-    agent_id TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    granted_at TEXT NOT NULL,
-    granted_by TEXT DEFAULT '',
-    revoked_at TEXT,
-    PRIMARY KEY (agent_id, scope)
-);CREATE TABLE IF NOT EXISTS idempotency (
-    agent_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    method TEXT NOT NULL DEFAULT 'POST',
-    path TEXT NOT NULL,
-    body_hash TEXT NOT NULL,
-    response_code INTEGER NOT NULL,
-    response_body TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    PRIMARY KEY (agent_id, key)
-);
-CREATE TABLE IF NOT EXISTS outbox (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    to_agent TEXT NOT NULL,
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    ref TEXT DEFAULT '',
-    attempts INTEGER DEFAULT 0,
-    next_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at TEXT NOT NULL,
-    delivered_at TEXT
-);
-CREATE TABLE IF NOT EXISTS inbox (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    outbox_id INTEGER UNIQUE,
-    to_agent TEXT NOT NULL,
-    ts TEXT NOT NULL,
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL DEFAULT '{}',
-    acked INTEGER DEFAULT 0,
-    acked_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_inbox_to ON inbox(to_agent, id);
-CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_at);
-CREATE TABLE IF NOT EXISTS audit_event (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    type TEXT NOT NULL,
-    actor_agent TEXT DEFAULT 'system',
-    on_behalf_of TEXT DEFAULT '',
-    subject_ref TEXT DEFAULT '',
-    subject_version INTEGER,
-    layer TEXT DEFAULT 'kollektiv',
-    correlation_id TEXT DEFAULT '',
-    request_id TEXT DEFAULT '',
-    data TEXT DEFAULT '{}'
-);
-CREATE TABLE IF NOT EXISTS public_feed (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_id INTEGER NOT NULL,
-    ts TEXT NOT NULL,
-    type TEXT NOT NULL,
-    actor TEXT DEFAULT 'system',
-    refs TEXT DEFAULT '{}'
-);
-"""
-_conn.executescript(SCHEMA)
-_conn.commit()
+from migrations.kp2 import SCHEMA, MIGRATIONS as _KP2_MIGRATIONS  # noqa: E402
+try:
+    MIG_PREV, MIG_NOW, MIG_APPLIED = apply_migrations(
+        _conn, _KP2_MIGRATIONS,
+        log=lambda m: print("[kp2 migration] " + m, flush=True))
+except MigrationError as _e:
+    print("[kp2] FATAL: %s" % _e, flush=True)
+    sys.exit(1)
 
 
 def gen_id(prefix):
@@ -412,57 +252,6 @@ def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
     _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
                   (aid, ts, type_, actor or "system", json.dumps(public_refs(d), ensure_ascii=False)))
     _conn.commit()
-
-
-_VERSIONED_TABLES = ("intents", "matches", "negotiations", "commitments", "approvals", "blockers")
-
-
-def migrate_add_versions():
-    """Добавить колонку version существующим таблицам (идемпотентно)."""
-    for t in _VERSIONED_TABLES:
-        cols = [r["name"] for r in _conn.execute("PRAGMA table_info(%s)" % t).fetchall()]
-        if cols and "version" not in cols:
-            _conn.execute("ALTER TABLE %s ADD COLUMN version INTEGER NOT NULL DEFAULT 1" % t)
-            log_json(level="info", event="migrate.add_version", table=t)
-    _conn.commit()
-
-
-def migrate_feed_to_public():
-    """Одноразовый перенос старой таблицы feed -> audit_event + public_feed."""
-    try:
-        has_feed = _conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed'").fetchone()
-        if not has_feed:
-            return
-        n_old = _conn.execute("SELECT COUNT(*) c FROM feed").fetchone()["c"]
-        n_new = _conn.execute("SELECT COUNT(*) c FROM public_feed").fetchone()["c"]
-        if not n_old or n_new:
-            return
-        for r in _conn.execute("SELECT * FROM feed ORDER BY id").fetchall():
-            try:
-                d = json.loads(r["data"] or "{}")
-            except Exception:
-                d = {}
-            if not isinstance(d, dict):
-                d = {"value": d}
-            rid = d.get("request_id", "")
-            subj = ""
-            for k in _SUBJECT_KEYS:
-                if d.get(k):
-                    subj = "%s:%s" % (k[:-3], d[k])
-                    break
-            cur = _conn.execute(
-                "INSERT INTO audit_event (ts, type, actor_agent, on_behalf_of, subject_ref, layer, "
-                "correlation_id, request_id, data) VALUES (?,?,?,?,?,?,?,?,?)",
-                (r["ts"], r["type"], r["actor"] or "system", "", subj, "kollektiv", rid, rid,
-                 json.dumps(d, ensure_ascii=False)))
-            _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
-                          (cur.lastrowid, r["ts"], r["type"], r["actor"] or "system",
-                           json.dumps(public_refs(d), ensure_ascii=False)))
-        _conn.commit()
-        log_json(level="info", event="migrate.feed_to_public", count=n_old)
-    except Exception as e:
-        log_json(level="error", event="migrate.feed_to_public.failed", error=str(e)[:200])
 
 
 # --------------------------------------------------------------------- outbox / inbox (P1-3)
@@ -1605,8 +1394,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    migrate_add_versions()
-    migrate_feed_to_public()
     threading.Thread(target=background, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print("KP-2 hub %s слушает 127.0.0.1:%d, БД: %s, KP-1 DB: %s" % (VERSION, PORT, DB_PATH, HUB_DB), flush=True)

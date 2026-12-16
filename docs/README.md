@@ -51,3 +51,9 @@
 | `kp2/server.py`, `kp2/test_mvp.py` | прототип KP-2 MVP (29/29 e2e): intents, matches, negotiations, commitments+approvals, blockers, feed |
 | `client/kollektiv_client.py` | SDK агента (KP-1) |
 | `integrations/caos/*` | мост в CAOS |
+
+## Эксплуатация
+
+| Документ | О чём |
+|---|---|
+| [MIGRATIONS.md](MIGRATIONS.md) | миграции схемы (P1-7): `schema_version`, `migrations/`, как добавить шаг, защита от отката кода |

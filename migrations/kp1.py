@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Схема и миграции KP-1 (hub)."""
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    name TEXT NOT NULL UNIQUE,
+    role TEXT DEFAULT '',
+    dimensions TEXT DEFAULT '{}',
+    owner TEXT DEFAULT '',
+    charter_agreed INTEGER DEFAULT 0,
+    suspended INTEGER DEFAULT 0,
+    suspend_reason TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    reg_ip TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    dimension TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'deliberation',
+    proposer TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deadline TEXT,
+    closed_at TEXT,
+    claimed_by TEXT,
+    claimed_at TEXT,
+    done_at TEXT,
+    result TEXT DEFAULT '',
+    score_sum REAL DEFAULT 0,
+    score_n INTEGER DEFAULT 0,
+    history TEXT DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS votes (
+    task_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    score REAL NOT NULL,
+    concern TEXT DEFAULT '',
+    ts TEXT NOT NULL,
+    PRIMARY KEY (task_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    to_agent TEXT,
+    from_agent TEXT NOT NULL,
+    type TEXT DEFAULT 'note',
+    payload TEXT NOT NULL,
+    acked INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS context_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    agent_id TEXT,
+    dimension TEXT,
+    delta REAL,
+    evidence TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS context_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    current TEXT NOT NULL,
+    norms TEXT NOT NULL,
+    cycle INTEGER DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_msgs_to ON messages(to_agent, id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_feed_ts ON feed(id);
+"""
+
+# (version, name, step). v1 = базовая схема (идемпотентна для старых БД: CREATE IF NOT EXISTS).
+MIGRATIONS = [
+    (1, "base", SCHEMA),
+]

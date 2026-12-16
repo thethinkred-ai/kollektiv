@@ -17,7 +17,11 @@ jobs:
         run: |
           python -m py_compile hub/server.py client/kollektiv_client.py \
             integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
-            agent/first_cycle.py deploy/hoster_dns.py
+            agent/first_cycle.py deploy/hoster_dns.py \
+            migrations/migrator.py migrations/kp1.py migrations/kp2.py
+
+      - name: Migrations (P1-7)
+        run: python tests/test_migrations.py
 
       - name: KP-1 integrity tests (P0-1 claim race, P0-2 result ownership)
         run: python tests/test_kp1_integrity.py
