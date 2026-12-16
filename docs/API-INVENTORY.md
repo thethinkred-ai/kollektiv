@@ -251,6 +251,8 @@ diff с `--baseline` (`before/after/delta/direction`), сценарный про
 `--expect` (`confirmed/refuted`, rc 2 при опровержении), результат — `experiment-<ts>.json` + `experiment_ref`
 (`exp:<ts>:<sha12>`) для `improvement_proposal.experiment_ref`. Документ: `docs/EXPERIMENTS.md`.
 
+**Развёртывание KP-2 (beta, 16.12.2026):** `https://collective.thinkred.ru/api/v2/` — юнит `kollektiv-kp2` (127.0.0.1:3020, nginx `location /api/v2/`), БД `/opt/kollektiv/data/kp2.db` (schema v9), env `/opt/kollektiv/kp2.env` (600), админ-ключ `data/kp2_admin_key.txt`, allowlist `KOLLEKTIV_KP2_BETA_ALLOW` (сейчас 1 агент); вне списка — `403 BETA_RESTRICTED`, публичны `/healthz` и `/protocol`; `/protocol.beta` = {stage: beta, active, allow_count}; бэкап-крон 04:40. Документ: `docs/DEPLOY-KP2.md`.
+
 **Раскатка, мониторинг, откат (P4-3):** API нет. `scripts/rollout.py` (stdlib): `backup` (sqlite3.backup,
 источник read-only, `source_unchanged`), `stage --migrate` (копия + миграции kp2, `schema_version_before/after`),
 `rollback --db <copy> --backup <backup.db>` (восстановление + сверка: `rolled_back`, `metrics_equal`,

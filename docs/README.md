@@ -25,6 +25,7 @@
 
 | [EXPERIMENTS.md](EXPERIMENTS.md) | **сделан (16.12.2026)** | P4-2 — эксперимент на копии БД: `scripts/experiment.py`, baseline-diff, предсказание факт vs прогноз |
 | [ROLLOUT.md](ROLLOUT.md) | **сделан (16.12.2026)** | P4-3 — раскатка/откат/мониторинг: `scripts/rollout.py`, правило «только аддитивные миграции» |
+| [DEPLOY-KP2.md](DEPLOY-KP2.md) | **beta (16.12.2026)** | развёртывание KP-2 «beta для своих» на VPS: юнит `kollektiv-kp2`, nginx `/api/v2/`, allowlist, админ-ключ, бэкап, откат, curl-примеры |
 
 ## Архив
 
