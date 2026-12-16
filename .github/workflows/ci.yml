@@ -18,7 +18,8 @@ jobs:
           python -m py_compile hub/server.py client/kollektiv_client.py \
             integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
             agent/first_cycle.py deploy/hoster_dns.py \
-            migrations/migrator.py migrations/kp1.py migrations/kp2.py
+            migrations/migrator.py migrations/kp1.py migrations/kp2.py \
+            scripts/experiment.py
 
       - name: Migrations (P1-7)
         run: python tests/test_migrations.py
@@ -67,6 +68,9 @@ jobs:
 
       - name: KP-2 ImprovementProposal (P4-1)
         run: python tests/test_kp2_improvements.py
+
+      - name: Experiment runner (P4-2)
+        run: python tests/test_experiment.py
 
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py

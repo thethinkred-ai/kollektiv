@@ -244,3 +244,9 @@ Kollektiv не проверяет и не навязывает топологи�
 `experiment_ref` (`400 EXPERIMENT_REQUIRED`), `accepted`/`deployed` требуют `decision_ref` (ревью обязательно,
 `400 DECISION_REQUIRED`), недопустимый переход → `409 BAD_STATE`. Таблица `improvement_proposal` (миграция kp2 v9),
 `deployed_at`/`rolled_back_at`, события `improvement.created/{status}` в ленте (без текстов гипотез), `/api/v2/protocol.improvements`.
+
+**Эксперимент и сравнение (P4-2):** API нет. `scripts/experiment.py` (stdlib): копия БД через `sqlite3.backup()`
+(read-only подключение к источнику, sha256 до/после — `source_unchanged`), снимок метрик `<table>.total/<table>.<status>`,
+diff с `--baseline` (`before/after/delta/direction`), сценарный прогон `--scenarios`, проверка предсказания
+`--expect` (`confirmed/refuted`, rc 2 при опровержении), результат — `experiment-<ts>.json` + `experiment_ref`
+(`exp:<ts>:<sha12>`) для `improvement_proposal.experiment_ref`. Документ: `docs/EXPERIMENTS.md`.
