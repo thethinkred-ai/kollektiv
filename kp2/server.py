@@ -1456,6 +1456,8 @@ class Handler(BaseHTTPRequestHandler):
             c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
             if not c:
                 return self._err(404, "NOT_FOUND", "commitment не найден")
+            if c["owner_agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_COMMITMENT_OWNER", "чужое обязательство")
             if self._check_version(c):
                 return
             if c["status"] != "approved":

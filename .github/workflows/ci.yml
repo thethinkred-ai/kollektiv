@@ -46,6 +46,9 @@ jobs:
       - name: KP-2 versioning (P1-5)
         run: python tests/test_kp2_versions.py
 
+      - name: KP-2 negative scenarios (P1-6)
+        run: python tests/test_kp2_negatives.py
+
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 
