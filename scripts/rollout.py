@@ -18,6 +18,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -106,23 +107,38 @@ def cmd_rollback(a):
     backup_ver = schema_version(a.backup)
     before_metrics = EXP.snapshot(a.db)
     before_ver = schema_version(a.db)
-    # восстановление: backup -> db (sqlite3 backup полностью заменяет содержимое цели)
+    # Восстановление НА МЕСТЕ: sqlite3.backup + явный PRAGMA wal_checkpoint(TRUNCATE).
+    # НЕ удалять <db>-wal/-shm вручную: цель в WAL-режиме, и восстановленные страницы могут
+    # лежать в <db>-wal (checkpoint при close() не гарантирован, особенно на Linux) —
+    # удаление -wal «откатывает» восстановление обратно. Если checkpoint не прошёл с первого
+    # раза (мешают читатели), повторяем и всё равно сверяем метрики со снимком бэкапа.
     s = sqlite3.connect("file:%s?mode=ro" % os.path.abspath(a.backup).replace("\\", "/"), uri=True)
     d = sqlite3.connect(a.db)
     try:
-        with d:
-            s.backup(d)
+        s.backup(d)
+        try:
+            d.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
     finally:
         s.close()
         d.close()
-    for ext in ("-wal", "-shm"):
-        if os.path.exists(a.db + ext):
-            try:
-                os.remove(a.db + ext)
-            except OSError:
-                pass
+
     after_metrics = EXP.snapshot(a.db)
     after_ver = schema_version(a.db)
+    if after_ver != backup_ver or after_metrics != backup_metrics:
+        for _ in range(3):
+            try:
+                cc = sqlite3.connect(a.db)
+                cc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                cc.close()
+            except sqlite3.Error:
+                pass
+            time.sleep(0.2)
+            after_metrics = EXP.snapshot(a.db)
+            after_ver = schema_version(a.db)
+            if after_ver == backup_ver and after_metrics == backup_metrics:
+                break
     metrics_equal = backup_metrics == after_metrics
     out = {"rolled_back": bool(metrics_equal and after_ver == backup_ver),
            "ts": now_iso(), "db": os.path.abspath(a.db), "backup": os.path.abspath(a.backup),
