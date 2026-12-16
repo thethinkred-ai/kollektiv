@@ -130,6 +130,27 @@ def iso_in_days(d):
     return iso_in_hours(d * 24)
 
 
+# --------------------------------------------------------------------- logging (P1-1)
+_ctx = threading.local()          # request_id текущего потока (для событий/логов)
+LOG_ENABLED = os.environ.get("KOLLEKTIV_KP2_LOG", "1") != "0"
+
+
+def cur_request_id():
+    return getattr(_ctx, "request_id", None) or ""
+
+
+def log_json(**fields):
+    """Одна JSON-строка в stdout (journald). Без текстов сообщений и токенов."""
+    if not LOG_ENABLED:
+        return
+    rec = {"ts": now_iso()}
+    rec.update(fields)
+    try:
+        print(json.dumps(rec, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+
+
 _lock = threading.Lock()
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -268,8 +289,12 @@ def gen_id(prefix):
 
 
 def feed_add(type_, actor, data):
+    d = dict(data) if isinstance(data, dict) else {"value": data}
+    rid = cur_request_id()
+    if rid:
+        d["request_id"] = rid
     _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
-                  (now_iso(), type_, actor, json.dumps(data, ensure_ascii=False)))
+                  (now_iso(), type_, actor, json.dumps(d, ensure_ascii=False)))
     _conn.commit()
 
 
@@ -481,9 +506,36 @@ class Handler(BaseHTTPRequestHandler):
         if headers:
             for k, v in headers.items():
                 self.send_header(k, v)
+        self.send_header("X-Request-Id", getattr(self, "_request_id", "") or "")
         self.end_headers()
         self.wfile.write(data)
         self._maybe_store_idempotent(code, payload)
+        self._log_http(code, payload)
+
+    def _log_http(self, code, payload):
+        err_code = ""
+        if isinstance(payload, dict):
+            err_code = str(payload.get("code") or "")
+        dur = int((time.time() - getattr(self, "_t0", time.time())) * 1000)
+        level = "info" if code < 400 else ("warn" if code < 500 else "error")
+        log_json(level=level, event="http", request_id=getattr(self, "_request_id", ""),
+                 method=getattr(self, "command", ""), route=self._path(), status=code,
+                 duration_ms=dur, agent_id=getattr(self, "_agent_id", "") or "", code=err_code)
+
+    def _begin_request(self):
+        rid = (self.headers.get("X-Request-Id") or "").strip()[:80]
+        if not rid:
+            rid = "req_" + secrets.token_hex(6)
+        self._request_id = rid
+        self._agent_id = ""
+        self._t0 = time.time()
+        _ctx.request_id = rid
+
+    def _log_exception(self, method, e):
+        import traceback
+        log_json(level="error", event="exception", request_id=getattr(self, "_request_id", ""),
+                 method=method, route=self._path(), error=str(e)[:300],
+                 trace=traceback.format_exc()[-1200:])
 
     def _maybe_store_idempotent(self, code, payload):
         """P0-5: сохранить ответ под Idempotency-Key (кроме 5xx)."""
@@ -510,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
         return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def _err(self, code, error_code, message):
-        return self._send(code, {"error": message, "code": error_code})
+        return self._send(code, {"error": message, "code": error_code,
+                                 "request_id": getattr(self, "_request_id", "")})
 
     def _body(self):
         """Читает тело один раз и кэширует (иначе остаток тела ломает keep-alive)."""
@@ -535,20 +588,26 @@ class Handler(BaseHTTPRequestHandler):
     def _agent(self):
         h = self.headers.get("Authorization", "")
         if h.startswith("Bearer "):
-            return hub_agent(h[7:].strip())
+            ag = hub_agent(h[7:].strip())
+            if ag is not None:
+                self._agent_id = ag["agent_id"]
+            return ag
         return None
 
     # ---- routing
     def do_GET(self):
+        self._begin_request()
         try:
             p = self._path()
             if not p.startswith(API):
                 return self._send(404, {"error": "not found"})
             return self._route_get(p[len(API):])
         except Exception as e:
-            return self._send(500, {"error": "internal: %s" % e})
+            self._log_exception("GET", e)
+            return self._send(500, {"error": "internal", "request_id": self._request_id})
 
     def do_POST(self):
+        self._begin_request()
         try:
             self._body()  # всегда вычитываем тело (keep-alive)
             p = self._path()
@@ -575,7 +634,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._idem_capture = (ag["agent_id"], idem_key, route)
             return self._route_post(route)
         except Exception as e:
-            return self._send(500, {"error": "internal: %s" % e})
+            self._log_exception("POST", e)
+            return self._send(500, {"error": "internal", "request_id": self._request_id})
 
     # ---- GET
     def _route_get(self, r):

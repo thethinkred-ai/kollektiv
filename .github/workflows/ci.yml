@@ -31,6 +31,9 @@ jobs:
       - name: KP-2 trust labels (P0-4)
         run: python tests/test_kp2_trust.py
 
+      - name: KP-2 logging (P1-1)
+        run: python tests/test_kp2_logging.py
+
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 
