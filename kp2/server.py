@@ -290,6 +290,183 @@ def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
     _conn.commit()
 
 
+# --------------------------------------------------------------------- context packet (P2-1)
+CTX_DEFAULT_BYTES = int(os.environ.get("KOLLEKTIV_KP2_CTX_BYTES", "4096"))
+CTX_MAX_BYTES = int(os.environ.get("KOLLEKTIV_KP2_CTX_MAX_BYTES", "32768"))
+CTX_DEFAULT_ITEMS = int(os.environ.get("KOLLEKTIV_KP2_CTX_ITEMS", "20"))
+CTX_MAX_ITEMS = int(os.environ.get("KOLLEKTIV_KP2_CTX_MAX_ITEMS", "100"))
+
+_CTX_TABLES = {"intent": ("intents", "intent_id"), "match": ("matches", "match_id"),
+               "negotiation": ("negotiations", "negotiation_id"), "commitment": ("commitments", "commitment_id"),
+               "approval": ("approvals", "approval_id"), "blocker": ("blockers", "blocker_id")}
+_CTX_SOURCE = {"intent": "kp2.intents", "match": "kp2.matches", "negotiation": "kp2.negotiations",
+               "commitment": "kp2.commitments", "approval": "kp2.approvals", "blocker": "kp2.blockers"}
+
+
+def _ctx_row_id(kind, row):
+    return row[_CTX_TABLES[kind][1]]
+
+
+def _ctx_text(kind, row, owner):
+    if kind == "intent":
+        t = "[%s/%s/%s] %s" % (row["kind"], row["visibility"], row["status"], row["title"])
+        if (owner or row["visibility"] == "public") and row["text"]:
+            t += "\n" + row["text"]
+        return t
+    if kind == "match":
+        ints = ",".join(r["intent_id"] for r in _conn.execute(
+            "SELECT intent_id FROM match_intents WHERE match_id=? ORDER BY intent_id", (row["match_id"],)))
+        t = "[%s] kind=%s score=%s intents=%s" % (row["status"], row["kind"], row["score"], ints)
+        if row["rationale"]:
+            t += " rationale: " + row["rationale"]
+        return t
+    if kind == "negotiation":
+        try:
+            d = json.loads(row["draft"] or "{}")
+        except Exception:
+            d = {}
+        return "[%s] proposals=%d" % (row["status"], len(d.get("proposals") or []))
+    if kind == "commitment":
+        t = "[%s] %s" % (row["status"], row["text"])
+        if row["due"]:
+            t += " (due %s)" % row["due"]
+        return t
+    if kind == "approval":
+        return "[%s] %s" % (row["answer"] or "pending", row["question"])
+    if kind == "blocker":
+        t = "[%s/%s] %s" % (row["type"], row["status"], row["summary"])
+        if row["evidence"]:
+            t += " | " + row["evidence"]
+        return t
+    return ""
+
+
+def _ctx_neighbors(kind, r):
+    """Связанные сущности (для BFS по графу пакета)."""
+    out = []
+    if kind == "intent":
+        for m in _conn.execute("SELECT m.* FROM matches m JOIN match_intents mi ON mi.match_id=m.match_id "
+                               "WHERE mi.intent_id=?", (r["intent_id"],)).fetchall():
+            out.append(("match", m))
+        for b in _conn.execute("SELECT * FROM blockers WHERE subject_type='intent' AND subject_id=?",
+                               (r["intent_id"],)).fetchall():
+            out.append(("blocker", b))
+    elif kind == "match":
+        for it in _conn.execute("SELECT i.* FROM match_intents mi JOIN intents i ON i.intent_id=mi.intent_id "
+                                "WHERE mi.match_id=?", (r["match_id"],)).fetchall():
+            out.append(("intent", it))
+        for ng in _conn.execute("SELECT * FROM negotiations WHERE match_id=?", (r["match_id"],)).fetchall():
+            out.append(("negotiation", ng))
+    elif kind == "negotiation":
+        for m in _conn.execute("SELECT * FROM matches WHERE match_id=?", (r["match_id"],)).fetchall():
+            out.append(("match", m))
+        for c in _conn.execute("SELECT * FROM commitments WHERE negotiation_id=?",
+                               (r["negotiation_id"],)).fetchall():
+            out.append(("commitment", c))
+        for b in _conn.execute("SELECT * FROM blockers WHERE subject_type='negotiation' AND subject_id=?",
+                               (r["negotiation_id"],)).fetchall():
+            out.append(("blocker", b))
+    elif kind == "commitment":
+        if r["approval_id"]:
+            a = _conn.execute("SELECT * FROM approvals WHERE approval_id=?", (r["approval_id"],)).fetchone()
+            if a:
+                out.append(("approval", a))
+        if r["negotiation_id"]:
+            ng = _conn.execute("SELECT * FROM negotiations WHERE negotiation_id=?",
+                               (r["negotiation_id"],)).fetchone()
+            if ng:
+                out.append(("negotiation", ng))
+        for b in _conn.execute("SELECT * FROM blockers WHERE subject_type='commitment' AND subject_id=?",
+                               (r["commitment_id"],)).fetchall():
+            out.append(("blocker", b))
+    elif kind == "approval":
+        if r["subject_type"] == "commitment" and r["subject_id"]:
+            c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (r["subject_id"],)).fetchone()
+            if c:
+                out.append(("commitment", c))
+    elif kind == "blocker":
+        st, sv = r["subject_type"], r["subject_id"]
+        if st in ("intent", "commitment", "negotiation"):
+            tname, col = _CTX_TABLES[st]
+            x = _conn.execute("SELECT * FROM %s WHERE %s=?" % (tname, col), (sv,)).fetchone()
+            if x:
+                out.append((st, x))
+    return out
+
+
+def _ctx_intent_allowed(it, actor_agent):
+    """Видимость intent: private/draft — только владельцу."""
+    if (it["visibility"] != "public" or it["status"] == "draft"):
+        return it["agent_id"] == actor_agent
+    return True
+
+
+def build_context(subject_ref, actor_agent, max_bytes, max_items):
+    """Собрать ContextPacket: минимальная проекция связанных сущностей с provenance.
+
+    Возвращает (packet, None) или (None, (code, error_code, message)).
+    """
+    if ":" not in (subject_ref or ""):
+        return None, (400, "BAD_SUBJECT", "subject=<type>:<id> (intent|match|negotiation|commitment|approval|blocker)")
+    kind, sid = subject_ref.split(":", 1)
+    kind, sid = kind.strip(), sid.strip()
+    if kind not in _CTX_TABLES or not sid:
+        return None, (400, "BAD_SUBJECT", "subject=<type>:<id> (intent|match|negotiation|commitment|approval|blocker)")
+    tname, col = _CTX_TABLES[kind]
+    row = _conn.execute("SELECT * FROM %s WHERE %s=?" % (tname, col), (sid,)).fetchone()
+    if not row:
+        return None, (404, "NOT_FOUND", "%s не найден(а)" % kind)
+    if kind == "intent" and not _ctx_intent_allowed(row, actor_agent):
+        return None, (403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
+
+    items, seen = [], set()
+    queue = deque([(kind, row)])
+    guard = 0
+    while queue and guard < 500:
+        guard += 1
+        k, r = queue.popleft()
+        oid = _ctx_row_id(k, r)
+        key = "%s:%s" % (k, oid)
+        if key in seen:
+            continue
+        if k == "intent" and not _ctx_intent_allowed(r, actor_agent):
+            continue
+        seen.add(key)
+        owner = (r["agent_id"] == actor_agent) if k == "intent" else True
+        items.append({"type": k, "ref": key, "version": row_version(r),
+                      "text": _ctx_text(k, r, owner), "source": _CTX_SOURCE[k],
+                      "trust": TRUST_UNTRUSTED})
+        for nk, nr in _ctx_neighbors(k, r):
+            queue.append((nk, nr))
+
+    # лимиты: элементы и байты (item JSON в utf-8)
+    out_items, used, truncated = [], 0, False
+    for it in items:
+        if len(out_items) >= max_items:
+            truncated = True
+            break
+        base = dict(it, text="")
+        base_b = len(json.dumps(base, ensure_ascii=False).encode("utf-8"))
+        t_b = it["text"].encode("utf-8")
+        budget = max_bytes - used - base_b
+        if budget <= 16:
+            truncated = True
+            break
+        if len(t_b) > budget:
+            cut = t_b[:budget].decode("utf-8", "ignore")
+            out_items.append(dict(it, text=cut))
+            used += base_b + len(cut.encode("utf-8"))
+            truncated = True
+            break
+        out_items.append(it)
+        used += base_b + len(t_b)
+
+    packet = {"v": 2, "subject": "%s:%s" % (kind, sid), "generated_at": now_iso(),
+              "count": len(out_items), "bytes": used, "max_bytes": max_bytes,
+              "max_items": max_items, "truncated": truncated, "items": out_items}
+    return packet, None
+
+
 # --------------------------------------------------------------------- outbox / inbox (P1-3)
 def outbox_add(to_agent, type_, payload, ref=""):
     _conn.execute(
@@ -777,6 +954,26 @@ class Handler(BaseHTTPRequestHandler):
                                         approvals={"pending": pend,
                                                    "avg_wait_ms": round(avgw, 1) if avgw is not None else None},
                                         counts=counts))
+        if r == "/context":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            q = self._query()
+            subject = (q.get("subject", [""])[0] or "").strip()
+            try:
+                mb = int(q.get("max_bytes", [str(CTX_DEFAULT_BYTES)])[0])
+            except Exception:
+                mb = CTX_DEFAULT_BYTES
+            try:
+                mi = int(q.get("max_items", [str(CTX_DEFAULT_ITEMS)])[0])
+            except Exception:
+                mi = CTX_DEFAULT_ITEMS
+            mb = max(256, min(mb, CTX_MAX_BYTES))
+            mi = max(1, min(mi, CTX_MAX_ITEMS))
+            packet, err = build_context(subject, ag["agent_id"], mb, mi)
+            if err:
+                return self._err(err[0], err[1], err[2])
+            return self._send(200, packet)
         if r == "/inbox":
             ag = self._agent()
             if not ag:
@@ -835,6 +1032,12 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "context": {"endpoint": "GET /api/v2/context?subject=<type>:<id>&max_bytes=&max_items=",
+                            "subject_types": sorted(_CTX_TABLES.keys()),
+                            "principle": "проекция, а не профиль: минимальный пакет связанных сущностей с provenance",
+                            "item_fields": ["type", "ref", "version", "text", "source", "trust"],
+                            "limits": {"default_bytes": CTX_DEFAULT_BYTES, "max_bytes": CTX_MAX_BYTES,
+                                       "default_items": CTX_DEFAULT_ITEMS, "max_items": CTX_MAX_ITEMS}},
                 "rate_limit": {"ip_per_min": RATE_IP, "agent_per_min": RATE_AGENT, "window_s": RATE_WINDOW,
                                "error": "429 RATE_LIMITED", "header": "Retry-After"},
                 "versioning": {"header": "If-Match", "body_field": "expected_version", "etag": True,

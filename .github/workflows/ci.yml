@@ -35,6 +35,9 @@ jobs:
       - name: Protocol fields (P1-10)
         run: python tests/test_protocol_fields.py
 
+      - name: KP-2 context packet (P2-1)
+        run: python tests/test_kp2_context.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

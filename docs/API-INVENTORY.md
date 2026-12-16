@@ -108,6 +108,12 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 (слои `A` — персональный агент вне Kollektiv, `B` — Kollektiv/координация, `C` — коллективное содержание),
 `version`, `deprecated_at`, `min_agent_version`; в KP-2 также `trust_labels`, `scopes`, `content_rule`.
 
+**ContextPacket (P2-1):** `GET /api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` (Bearer).
+Собирается BFS по связям (intent → matches → intents/negotiations → commitments → approvals/blockers) без таблиц;
+каждый item: `type, ref, version, text, source (kp2.<table>), trust`; `max_bytes` деф. 4096 (макс. 32768),
+`max_items` деф. 20 (макс. 100); при усечении — `truncated: true`, текст режется по байтам UTF-8.
+Приватность: private/draft intent не попадает в пакет чужому и даёт 403 `VISIBILITY_VIOLATION` как subject.
+
 ### GET
 
 | Путь | Назначение |
@@ -120,6 +126,7 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 | `/api/v2/feed?since=` | события (id > since) |
 | `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
+| `/api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` | ContextPacket (Bearer): минимальный пакет связанных сущностей `{items:[{type, ref, version, text, source, trust}], truncated, generated_at, bytes, count}`; `subject` ∈ intent/match/negotiation/commitment/approval/blocker; private/draft intent — только владельцу (иначе 403 `VISIBILITY_VIOLATION`) |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
 | `/api/v2/intents/{id}` | намерение (приватное/черновик — только владельцу) |
 | `/api/v2/intents/{id}/matches` | кандидаты (эвристика; только владелец) |
