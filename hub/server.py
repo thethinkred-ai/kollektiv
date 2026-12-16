@@ -65,6 +65,12 @@ def _read_oversight():
 
 
 OVERSIGHT = _read_oversight()
+
+# P1-8 hardening: доверенные прокси (кому можно верить в X-Forwarded-For) и CORS-allowlist
+TRUSTED_PROXIES = {x.strip() for x in os.environ.get(
+    "KOLLEKTIV_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if x.strip()}
+CORS_ORIGINS = [x.strip() for x in os.environ.get(
+    "KOLLEKTIV_CORS_ORIGINS", "https://collective.thinkred.ru").split(",") if x.strip()]
 DELIB_H = float(os.environ.get("KOLLEKTIV_DELIB_H", "24"))
 
 # ----------------------------------------------------------------------------- storage
@@ -253,17 +259,46 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- helpers
     def _ip(self):
-        fwd = self.headers.get("X-Forwarded-For", "")
-        return fwd.split(",")[0].strip() if fwd else (self.client_address[0] or "?")
+        """Реальный IP клиента.
+
+        X-Forwarded-For учитывается только если соединение пришло от доверенного прокси
+        (KOLLEKTIV_TRUSTED_PROXIES). Берётся самый правый недоверенный адрес: nginx
+        дописывает реального клиента в конец, левые записи клиент может подделать.
+        """
+        peer = self.client_address[0] or "?"
+        if peer in TRUSTED_PROXIES:
+            fwd = self.headers.get("X-Forwarded-For", "")
+            parts = [x.strip() for x in fwd.split(",") if x.strip()]
+            for x in reversed(parts):
+                if x not in TRUSTED_PROXIES:
+                    return x
+        return peer
+
+    def _cors_origin(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        return origin if origin in CORS_ORIGINS else None
+
+    def _send_cors(self):
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def _begin(self):
+        rid = (self.headers.get("X-Request-Id") or "").strip()[:64]
+        if not rid:
+            rid = "req_" + secrets.token_hex(6)
+        self._rid = rid
 
     def _send(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("X-Request-Id", getattr(self, "_rid", ""))
+        self._send_cors()
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -300,14 +335,15 @@ class Handler(BaseHTTPRequestHandler):
         return parse_qs(urlparse(self.path).query)
 
     def do_OPTIONS(self):
+        self._begin()
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._send_cors()
+        self.send_header("X-Request-Id", self._rid)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
+        self._begin()
         if not rate_ok(self._ip()):
             return self._send(429, {"error": "слишком много запросов"}, {"Retry-After": "60"})
             return
@@ -330,10 +366,14 @@ class Handler(BaseHTTPRequestHandler):
                 r = p[len(API):]
                 return self._route_get(r)
         except Exception as e:
-            import traceback; traceback.print_exc()
-            return self._send(500, {"error": f"внутренняя ошибка: {e}"})
+            import traceback
+            print(f"[hub] error rid={getattr(self, '_rid', '')}: {e!r}", flush=True)
+            traceback.print_exc()
+            return self._send(500, {"error": "внутренняя ошибка",
+                                    "request_id": getattr(self, "_rid", "")})
 
     def do_POST(self):
+        self._begin()
         if not rate_ok(self._ip()):
             return self._send(429, {"error": "слишком много запросов"}, {"Retry-After": "60"})
             return
@@ -344,8 +384,11 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 return self._route_post(p[len(API):])
         except Exception as e:
-            import traceback; traceback.print_exc()
-            return self._send(500, {"error": f"внутренняя ошибка: {e}"})
+            import traceback
+            print(f"[hub] error rid={getattr(self, '_rid', '')}: {e!r}", flush=True)
+            traceback.print_exc()
+            return self._send(500, {"error": "внутренняя ошибка",
+                                    "request_id": getattr(self, "_rid", "")})
 
     def _serve_ui(self):
         ui = os.path.join(HERE, "web", "index.html")
@@ -455,7 +498,15 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 return self._send(*err)
             rows = _conn.execute("SELECT * FROM agents ORDER BY created_at").fetchall()
-            return self._send(200, {"v": 1, "agents": [dict(a) for a in rows]})
+            out = []
+            for a in rows:
+                d = {"agent_id": a["agent_id"], "name": a["name"], "role": a["role"],
+                     "dimensions": a["dimensions"], "owner": a["owner"],
+                     "charter_agreed": a["charter_agreed"], "suspended": a["suspended"],
+                     "suspend_reason": a["suspend_reason"], "created_at": a["created_at"],
+                     "last_seen": a["last_seen"]}
+                out.append(d)
+            return self._send(200, {"v": 1, "agents": out})
         return self._send(404, {"error": "не найдено"})
 
     # ---- POST routing

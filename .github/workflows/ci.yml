@@ -26,6 +26,9 @@ jobs:
       - name: KP-1 integrity tests (P0-1 claim race, P0-2 result ownership)
         run: python tests/test_kp1_integrity.py
 
+      - name: KP-1 hardening (P1-8)
+        run: python tests/test_kp1_hardening.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

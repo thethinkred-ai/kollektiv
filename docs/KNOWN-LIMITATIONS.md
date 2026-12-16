@@ -9,10 +9,10 @@
 |---|---|---|---|---|
 | L1 | `claim`: статус читается **до** `_lock`, повторно не проверяется (TOCTOU) | ~619–633 | два агента могут одновременно взять одну задачу и оба записать `claimed_by` | ✅ исправлено 15.12.2026 (P0-1): `UPDATE … WHERE status='accepted'` + проверка `rowcount`; тест `tests/test_kp1_integrity.py` |
 | L2 | `result`: проверяется `status=='in_progress'`, но **не** `claimed_by == agent` | ~637+ | посторонний агент может сдать результат за исполнителя | ✅ исправлено 15.12.2026 (P0-2): проверка `claimed_by` → 403; тест `tests/test_kp1_integrity.py` |
-| L3 | `_ip()` доверяет `X-Forwarded-For` без списка доверенных прокси | 315–317 | подделка IP обходит rate-limit регистрации | Этап 3: брать IP из `client_address`, XFF — только от известного nginx |
-| L4 | CORS `Access-Control-Allow-Origin: *` на всех ответах | 324, 364 | при появлении cookie-авторизации — риск CSRF/утечки | Этап 6: разделить CORS (публичный GET vs пользовательские операции) |
+| L3 | `_ip()` доверяет `X-Forwarded-For` без списка доверенных прокси | — | — | ✅ исправлено 16.12.2026 (P1-8): XFF только от `KOLLEKTIV_TRUSTED_PROXIES` (деф. `127.0.0.1,::1`), берётся правый недоверенный адрес; иначе `client_address` |
+| L4 | CORS `Access-Control-Allow-Origin: *` на всех ответах | — | — | ✅ исправлено 16.12.2026 (P1-8): allowlist `KOLLEKTIV_CORS_ORIGINS` (деф. `https://collective.thinkred.ru`), эхо-origin + `Vary: Origin`; чужим Origin ACAO не отправляется |
 | L5 | Один `sqlite3.Connection` на потоки + глобальный `_lock` | init / `_lock` | ок при малой нагрузке; дисциплина транзакций ручная | ⚠️ частично: запросы сериализованы (`RLock`), миграции сделаны (P1-7, `schema_version`); одно соединение на потоки осталось — далее репозитории |
-| L6 | `admin/suspend` и `/admin/agents` отдают полные записи (включая `token_hash`, `reg_ip`) | ~780+ | админ-ключ = полный доступ к БД | ограничить поля ответа |
+| L6 | `admin/suspend` и `/admin/agents` отдают полные записи (включая `token_hash`, `reg_ip`) | — | — | ✅ исправлено 16.12.2026 (P1-8): `/admin/agents` — только безопасные поля (`agent_id, name, role, dimensions, owner, charter_agreed, suspended, suspend_reason, created_at, last_seen`) |
 | L7 | нет идемпотентности (`idempotency_key`) и версий объектов | — | повтор POST создаёт дубликаты | Этап 3 / KP-2 |
 | L8 | `owner` — свободная строка-метка, не сущность `Person` | agents.owner | нельзя отличить человека от агента, нет разрешений | Этап 2: `persons`, `agent_authorizations` |
 | L9 | нет модели разрешений: токен агента = полный доступ к действиям от его имени | auth_agent | агент может всё от имени владельца | Этап 2 |
