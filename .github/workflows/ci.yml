@@ -75,6 +75,9 @@ jobs:
       - name: Rollout/rollback/monitor (P4-3)
         run: python tests/test_rollout.py
 
+      - name: KP-2 beta allowlist
+        run: python tests/test_kp2_beta.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 
