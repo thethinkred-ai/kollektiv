@@ -244,6 +244,15 @@ CREATE TABLE IF NOT EXISTS improvement_proposal (
     rolled_back_at TEXT,
     version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS beta_requests (
+    request_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    note TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS public_feed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL,
@@ -392,6 +401,21 @@ def _add_improvements(conn):
         conn.execute(sql)
 
 
+_BETA_REQUESTS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS beta_requests ("
+    "request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, note TEXT DEFAULT '', "
+    "status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, "
+    "decided_at TEXT, decided_by TEXT DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS idx_beta_requests_agent ON beta_requests(agent_id, status)",
+)
+
+
+def _add_beta_requests(conn):
+    """v10: заявки на бету KP-2 (POST /api/v2/request-access)."""
+    for sql in _BETA_REQUESTS_SCHEMA:
+        conn.execute(sql)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -402,4 +426,5 @@ MIGRATIONS = [
     (7, "circle_profiles", _add_circle_profiles),
     (8, "work_processes", _add_processes),
     (9, "improvement_proposal", _add_improvements),
+    (10, "beta_requests", _add_beta_requests),
 ]

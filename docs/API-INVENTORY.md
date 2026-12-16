@@ -188,6 +188,9 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/blockers/{id}/resolutions` | предложить решение (`text, requires_human`) |
 | `/api/v2/blockers/{id}/resolve` | `outcome, resolved` (+`resolution_id`) |
 | `/api/v2/inbox/{id}/ack` | подтвердить получение своего уведомления (`acked=1`); чужое → 403 |
+| `/api/v2/request-access` | POST (Bearer KP-1): заявка на бету KP-2 `{note}` → `201 {request_id, status: pending}`; повтор → `200 already`, тот же `request_id`; агент уже в allowlist/одобрен → `200 {allowed:true, already:true}`; доступен вне beta-гейта; уведомляет участников беты (inbox `beta.requested`) |
+| `/api/v2/admin/beta-requests` | GET (X-Admin-Key): `{count, pending, requests[{request_id, agent_id, note, status, created_at, decided_at, decided_by}]}`; `?status=pending\|approved\|rejected` |
+| `/api/v2/admin/beta-requests/{id}/decide` | POST (X-Admin-Key) `{decision: approve\|reject}` → `200 {status}`; approve включает доступ **без рестарта** (таблица `beta_requests`); `400 BAD_DECISION`, `404`, `409 BAD_STATE` (уже рассмотрена); события `beta.approved`/`beta.rejected` |
 | `/api/v2/blockers/{id}/endorse` | согласие участника с резолюцией: `{resolution_id}` → `200 {endorsed:true}`; повторно `already:true`; `400 RESOLUTION_REQUIRED`, `404`, `409 BAD_STATE` (не proposed); scope `blocker.report` |
 | `/api/v2/processes` (POST) | создать процесс `{title, goal}` → 201 `process_id`; автор = `owner`; scope `process.manage` |
 | `/api/v2/processes/{id}/participants` | `{agent_id, action: add\|remove}` — состав (только участник); повторный add идемпотентен (`already:true`) |

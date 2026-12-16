@@ -8,7 +8,7 @@
   1. Пустая БД + kp1/kp2 MIGRATIONS -> все шаги применяются, schema_version заполнен.
   2. Повторный apply -> no-op (applied == []).
   3. БД с будущей версией (99) -> MigrationError.
-  4. Старая БД с таблицей feed -> шаги kp2 (v1..v9) переносят события в public_feed.
+  4. Старая БД с таблицей feed -> шаги kp2 (v1..v10) переносят события в public_feed.
   5. Серверы: свежая БД -> старт; повторный старт -> ok; БД с версией 999 -> процесс
      завершается с кодом 1 и не открывает порт.
 """
@@ -92,11 +92,11 @@ def main():
 
     c = sqlite3.connect(":memory:")
     prev, now, applied = apply_migrations(c, kp2.MIGRATIONS)
-    check("kp2: пустая БД -> применены v1..v9", now == 9 and applied == [1, 2, 3, 4, 5, 6, 7, 8, 9], f"{applied}")
+    check("kp2: пустая БД -> применены v1..v10", now == 10 and applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], f"{applied}")
     cols = [r[1] for r in c.execute("PRAGMA table_info(intents)").fetchall()]
     check("kp2: intents.version есть", "version" in cols, str(cols))
     prev, now, applied = apply_migrations(c, kp2.MIGRATIONS)
-    check("kp2: повторный запуск -> no-op", applied == [] and now == 9, f"{applied}")
+    check("kp2: повторный запуск -> no-op", applied == [] and now == 10, f"{applied}")
     c.close()
 
     # future version -> error
@@ -112,7 +112,7 @@ def main():
     check("kp2: будущая версия (99) -> MigrationError", raised)
     c.close()
 
-    # old DB with feed rows (old-style) -> v1..v9 migrate feed into public_feed/audit
+    # old DB with feed rows (old-style) -> v1..v10 migrate feed into public_feed/audit
     c = sqlite3.connect(":memory:")
     c.execute("CREATE TABLE feed (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, "
               "type TEXT NOT NULL, actor TEXT DEFAULT 'system', data TEXT DEFAULT '{}')")
@@ -127,7 +127,7 @@ def main():
     n_aud = c.execute("SELECT COUNT(*) FROM audit_event").fetchone()[0]
     refs = " ".join(r[0] for r in c.execute("SELECT refs FROM public_feed").fetchall())
     check("kp2 (старая БД): feed перенесён (2 события) и версии применены",
-          applied == [1, 2, 3, 4, 5, 6, 7, 8, 9] and n_pub == 2 and n_aud == 2, f"{applied} pub={n_pub} aud={n_aud}")
+          applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] and n_pub == 2 and n_aud == 2, f"{applied} pub={n_pub} aud={n_aud}")
     check("kp2 (старая БД): public_feed без текстов (нет OLD-SECRET)", "OLD-SECRET" not in refs, refs[:160])
     c.close()
 
@@ -162,12 +162,12 @@ def main():
         if not wait_port(KP2_PORT):
             print("kp2 did not start"); return 1
         check("kp2: старт, /healthz ok", get(KP2 + "/api/v2/healthz")[0] == 200)
-        check("kp2: schema_version = [1, 2, 3, 4, 5, 6, 7, 8, 9]", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9], str(versions(kp2_db)))
+        check("kp2: schema_version = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], str(versions(kp2_db)))
         procs[1].terminate(); procs[1].wait(timeout=5)
         procs[1] = subprocess.Popen([sys.executable, KP2_SERVER], env=env2,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         check("kp2: повторный старт (no-op)", wait_port(KP2_PORT) and get(KP2 + "/api/v2/healthz")[0] == 200)
-        check("kp2: schema_version не изменился", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9], str(versions(kp2_db)))
+        check("kp2: schema_version не изменился", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], str(versions(kp2_db)))
         procs[1].terminate(); procs[1].wait(timeout=5)
 
         # future version -> refuse to start
