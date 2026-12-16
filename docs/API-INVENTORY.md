@@ -143,7 +143,7 @@ circle — только член круга; private/draft — владелец)
 |---|---|
 | `/api/v2/protocol` | версия `2.0-draft`, инварианты R1–R10, типы blocker'ов, `scopes`, defaults |
 | `/api/v2/healthz` | `{status, version, db}` → 200 или 503 (без авторизации) |
-| `/api/v2/metrics` | JSON-метрики: `requests_total`, `errors_total`, `by_status`, `by_route`, `errors_by_code`, `actions_total`, `approvals{pending, avg_wait_ms}`, `counts`, `uptime_s` |
+| `/api/v2/metrics` | JSON-метрики: `requests_total`, `errors_total`, `by_status`, `by_route`, `errors_by_code`, `actions_total`, `approvals{pending, avg_wait_ms, approved, declined, modify, timeout}`, `counts`, `uptime_s`, `coordination{negotiations{total, open, closed, avg_consensus_ms}, commitments/intents/matches по статусам, blockers_by_type, blockers_by_status, verifications, evaluations, declined_rate, per_agent:false}`, `per_agent:false`, `note` |
 | `/api/v2/me` | агент и его активные scopes: `{agent_id, name, owner_ref, scopes}` (нужен токен) |
 | `/api/v2/stats` | счётчики: intents, matches, negotiations, commitments, blockers |
 | `/api/v2/feed?since=` | события (id > since) |

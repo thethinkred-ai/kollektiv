@@ -1072,6 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
                     "by_route": dict(_METRICS["by_route"]),
                     "errors_by_code": dict(_METRICS["errors_by_code"]),
                 }
+            ans, timeout_n, coordination = {}, 0, {}
             try:
                 acts = {row["type"]: row["c"] for row in _conn.execute(
                     "SELECT type, COUNT(*) c FROM public_feed GROUP BY type").fetchall()}
@@ -1082,13 +1083,50 @@ class Handler(BaseHTTPRequestHandler):
                 counts = {k: _conn.execute("SELECT COUNT(*) c FROM " + t).fetchone()["c"] for k, t in (
                     ("intents", "intents"), ("matches", "matches"), ("negotiations", "negotiations"),
                     ("commitments", "commitments"), ("blockers", "blockers"))}
+                # --- P2-6: метрики координации (только агрегаты, без разбивки по участникам)
+                ans = {row[0]: row[1] for row in _conn.execute(
+                    "SELECT answer, COUNT(*) FROM approvals WHERE answer IS NOT NULL GROUP BY answer").fetchall()}
+                timeout_n = _conn.execute(
+                    "SELECT COUNT(*) c FROM approvals WHERE confirmed_via='timeout'").fetchone()["c"]
+                answered = sum(ans.values())
+                ng_tot = _conn.execute("SELECT COUNT(*) c FROM negotiations").fetchone()["c"]
+                ng_closed = _conn.execute(
+                    "SELECT COUNT(*) c FROM negotiations WHERE closed_at IS NOT NULL").fetchone()["c"]
+                ng_avg = _conn.execute(
+                    "SELECT AVG((julianday(closed_at)-julianday(created_at))*86400000.0) a "
+                    "FROM negotiations WHERE closed_at IS NOT NULL").fetchone()["a"]
+                coordination = {
+                    "negotiations": {"total": ng_tot, "open": ng_tot - ng_closed, "closed": ng_closed,
+                                     "avg_consensus_ms": round(ng_avg, 1) if ng_avg is not None else None},
+                    "commitments": {row[0]: row[1] for row in _conn.execute(
+                        "SELECT status, COUNT(*) FROM commitments GROUP BY status").fetchall()},
+                    "intents": {row[0]: row[1] for row in _conn.execute(
+                        "SELECT status, COUNT(*) FROM intents GROUP BY status").fetchall()},
+                    "matches": {row[0]: row[1] for row in _conn.execute(
+                        "SELECT status, COUNT(*) FROM matches GROUP BY status").fetchall()},
+                    "blockers_by_type": {row[0]: row[1] for row in _conn.execute(
+                        "SELECT type, COUNT(*) FROM blockers GROUP BY type").fetchall()},
+                    "blockers_by_status": {row[0]: row[1] for row in _conn.execute(
+                        "SELECT status, COUNT(*) FROM blockers GROUP BY status").fetchall()},
+                    "verifications": _conn.execute("SELECT COUNT(*) c FROM verifications").fetchone()["c"],
+                    "evaluations": _conn.execute("SELECT COUNT(*) c FROM evaluations").fetchone()["c"],
+                    "declined_rate": round(ans.get("decline", 0) / answered, 3) if answered else None,
+                    "per_agent": False,
+                }
             except Exception:
                 acts, pend, avgw, counts = {}, 0, None, {}
             return self._send(200, dict(m, v=2, version=VERSION, uptime_s=int(time.time() - _STARTED),
                                         actions_total=acts,
                                         approvals={"pending": pend,
-                                                   "avg_wait_ms": round(avgw, 1) if avgw is not None else None},
-                                        counts=counts))
+                                                   "avg_wait_ms": round(avgw, 1) if avgw is not None else None,
+                                                   "approved": ans.get("approve", 0),
+                                                   "declined": ans.get("decline", 0),
+                                                   "modify": ans.get("modify", 0),
+                                                   "timeout": timeout_n},
+                                        coordination=coordination,
+                                        counts=counts,
+                                        per_agent=False,
+                                        note="только агрегаты; разбивка по участникам не публикуется (рейтинги запрещены)"))
         if r == "/context":
             ag = self._agent()
             if not ag:
@@ -1203,6 +1241,11 @@ class Handler(BaseHTTPRequestHandler):
                             "item_fields": ["type", "ref", "version", "text", "source", "trust"],
                             "limits": {"default_bytes": CTX_DEFAULT_BYTES, "max_bytes": CTX_MAX_BYTES,
                                        "default_items": CTX_DEFAULT_ITEMS, "max_items": CTX_MAX_ITEMS}},
+                "metrics": {"endpoint": "GET /api/v2/metrics",
+                            "content": "агрегаты координации: negotiations{total, open, closed, avg_consensus_ms}, "
+                                       "commitments/intents/matches по статусам, blockers_by_type/status, "
+                                       "approvals{pending, avg_wait_ms, approved, declined, modify, timeout}, declined_rate",
+                            "rule": "только агрегаты; разбивка по участникам запрещена (рейтинги не публикуются)"},
                 "rate_limit": {"ip_per_min": RATE_IP, "agent_per_min": RATE_AGENT, "window_s": RATE_WINDOW,
                                "error": "429 RATE_LIMITED", "header": "Retry-After"},
                 "versioning": {"header": "If-Match", "body_field": "expected_version", "etag": True,
