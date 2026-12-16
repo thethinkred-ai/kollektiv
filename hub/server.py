@@ -377,6 +377,15 @@ class Handler(BaseHTTPRequestHandler):
         p = self._path()
         try:
             with _lock:
+                if p == "/healthz":
+                    try:
+                        _conn.execute("SELECT 1").fetchone()
+                        db_ok = True
+                    except Exception:
+                        db_ok = False
+                    return self._send(200 if db_ok else 503,
+                                      {"status": "ok" if db_ok else "degraded", "version": VERSION,
+                                       "db": "ok" if db_ok else "error"})
                 if p == "/" or p == "/index.html":
                     return self._serve_ui()
                 if not p.startswith(API):

@@ -139,6 +139,26 @@ def cur_request_id():
     return getattr(_ctx, "request_id", None) or ""
 
 
+
+# --------------------------------------------------------------------- metrics (P1-2)
+_metrics_lock = threading.Lock()
+_METRICS = {"requests_total": 0, "errors_total": 0, "by_status": {}, "by_route": {}, "errors_by_code": {}}
+_STARTED = time.time()
+
+
+def metrics_record(method, route, status, code):
+    with _metrics_lock:
+        _METRICS["requests_total"] += 1
+        if status >= 400:
+            _METRICS["errors_total"] += 1
+            if code:
+                _METRICS["errors_by_code"][code] = _METRICS["errors_by_code"].get(code, 0) + 1
+        sk = str(status)
+        _METRICS["by_status"][sk] = _METRICS["by_status"].get(sk, 0) + 1
+        rk = "%s %s" % (method, route)
+        _METRICS["by_route"][rk] = _METRICS["by_route"].get(rk, 0) + 1
+
+
 def log_json(**fields):
     """Одна JSON-строка в stdout (journald). Без текстов сообщений и токенов."""
     if not LOG_ENABLED:
@@ -518,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
             err_code = str(payload.get("code") or "")
         dur = int((time.time() - getattr(self, "_t0", time.time())) * 1000)
         level = "info" if code < 400 else ("warn" if code < 500 else "error")
+        metrics_record(getattr(self, "command", ""), self._path(), code, err_code)
         log_json(level=level, event="http", request_id=getattr(self, "_request_id", ""),
                  method=getattr(self, "command", ""), route=self._path(), status=code,
                  duration_ms=dur, agent_id=getattr(self, "_agent_id", "") or "", code=err_code)
@@ -639,6 +660,41 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET
     def _route_get(self, r):
+        if r == "/healthz":
+            try:
+                _conn.execute("SELECT 1").fetchone()
+                db_ok = True
+            except Exception:
+                db_ok = False
+            return self._send(200 if db_ok else 503,
+                              {"status": "ok" if db_ok else "degraded", "version": VERSION,
+                               "db": "ok" if db_ok else "error"})
+        if r == "/metrics":
+            with _metrics_lock:
+                m = {
+                    "requests_total": _METRICS["requests_total"],
+                    "errors_total": _METRICS["errors_total"],
+                    "by_status": dict(_METRICS["by_status"]),
+                    "by_route": dict(_METRICS["by_route"]),
+                    "errors_by_code": dict(_METRICS["errors_by_code"]),
+                }
+            try:
+                acts = {row["type"]: row["c"] for row in _conn.execute(
+                    "SELECT type, COUNT(*) c FROM feed GROUP BY type").fetchall()}
+                pend = _conn.execute("SELECT COUNT(*) c FROM approvals WHERE answer IS NULL").fetchone()["c"]
+                avgw = _conn.execute(
+                    "SELECT AVG((julianday(answered_at)-julianday(asked_at))*86400000.0) a "
+                    "FROM approvals WHERE answered_at IS NOT NULL").fetchone()["a"]
+                counts = {k: _conn.execute("SELECT COUNT(*) c FROM " + t).fetchone()["c"] for k, t in (
+                    ("intents", "intents"), ("matches", "matches"), ("negotiations", "negotiations"),
+                    ("commitments", "commitments"), ("blockers", "blockers"))}
+            except Exception:
+                acts, pend, avgw, counts = {}, 0, None, {}
+            return self._send(200, dict(m, v=2, version=VERSION, uptime_s=int(time.time() - _STARTED),
+                                        actions_total=acts,
+                                        approvals={"pending": pend,
+                                                   "avg_wait_ms": round(avgw, 1) if avgw is not None else None},
+                                        counts=counts))
         if r == "/me":
             ag = self._agent()
             if not ag:
