@@ -4,7 +4,8 @@
 > ARCHITECTURE-2.0 (v2, 15.12.2026). Подлежит пересборке после шага 1; порядок:
 > ARCHITECTURE-2.0 → DOMAIN-MODEL → IDENTITY → AUTHORIZATION → PROTOCOL-KP2 → MIGRATION-PLAN.
 
-Статус: проект (Этап 1, 15.12.2026) · следует [ARCHITECTURE-2.0.md](ARCHITECTURE-2.0.md)
+Статус: проект (Этап 1, 15.12.2026; дополнено 16.12.2026 — §12, сверка с реализацией P0–P4) ·
+следует [ARCHITECTURE-2.0.md](ARCHITECTURE-2.0.md) (ред. 2.2)
 
 Модель построена на фундаментальном принципе: **персональный агент и его память — вне
 Kollektiv**; Kollektiv хранит только минимальные сведения, необходимые для взаимодействия.
@@ -48,6 +49,18 @@ Kollektiv**; Kollektiv хранит только минимальные свед
 | `Verification` | исполнение | другой участник | да | независимая проверка |
 | `Event` | сквозная | хаб | да | запись аудита; `PublicFeed` — проекция |
 | `CaosRef` | интеграция | хаб | да | соответствие объекту CAOS |
+| `CircleMember` | координация | участники круга | да | круг видимости (`circle_members`) |
+| `CircleProfile` | координация | член круга | да | объявленная топология (`coordination_model`) |
+| `ProcessParticipant` | координация | участник процесса | да | состав `WorkProcess` |
+| `FacetMatch` (DTO) | координация | — (вычисляется) | нет | объяснимое сопоставление по фасетам |
+| `IdempotencyRecord` | сквозная | хаб | да | ключ идемпотентности + сохранённый ответ |
+| `OutboxMessage` | сквозная | хаб | да | доставка событий агенту (outbox/inbox) |
+| `AuditEvent` | сквозная | хаб | да | аудит (полные данные; контент — до `forget`) |
+| `PublicFeedItem` | сквозная | хаб | да | публичная проекция без текстов |
+| `EvaluationRecord` | исполнение | оценщик | да | независимая оценка |
+| `ImprovementProposal` | эволюция | админ | да | предложение улучшения (P4-1) |
+| `ContextPacket` (DTO) | сквозная | — (вычисляется) | нет | проекция контекста для агента (P2-1) |
+| `SchemaVersion` | служебная | миграции | да | версия схемы |
 
 ## 3. Идентичность и подключение
 
@@ -245,3 +258,55 @@ Person(owner_ref) 1───* ExternalAgent ──1───1 AgentIdentity
 5. Как отзывается уже активное обязательство (ревокация/пересмотр) — новая версия или статус `revoked`?
 6. Хранить ли `Negotiation.versions[]` целиком или diff?
 7. Минимальный набор полей `AgentCapability` для матчинга без утечки личного.
+
+---
+
+## 12. Сущности и поля harness-слоя (AHE; отражение HARNESS-ARCHITECTURE §12)
+
+> Раздел добавлен 16.12.2026 по итогам пакетов P0–P4. Схема — `migrations/kp2.py` (миграции kp2 v1–v9)
+> и `hub/server.py` (KP-1); API — `docs/API-INVENTORY.md`.
+
+### 12.1. Служебные сущности
+
+| Сущность | Таблица | Поля | Правила |
+|---|---|---|---|
+| `IdempotencyRecord` | `idempotency` (PK `agent_id, key`) | `agent_id, key, method, path, body_hash, response_code, response_body, created_at, expires_at` | `Idempotency-Key` на критических POST; повтор с тем же телом → replay сохранённого ответа; другое тело/путь → `409 IDEMPOTENCY_CONFLICT`; TTL `KOLLEKTIV_KP2_IDEM_H` (24 ч) |
+| `OutboxMessage` | `outbox`, `inbox` | `id, to_agent, type, payload, ref, attempts, next_at, status, created_at`; `inbox(outbox_id, to_agent, ts, type, payload, acked, acked_at)` | пишется в одной транзакции с изменением данных; агент забирает `GET /api/v2/inbox`; delivered > 7 дн. и acked > 30 дн. чистятся |
+| `AuditEvent` | `audit_event` | `id, ts, type, actor_agent, on_behalf_of, subject_ref, subject_version, layer, request_id, data` | полные данные; `GET /api/v2/audit` — только админ или свой токен; при `forget` контент из `data` вычищается, факт и refs остаются |
+| `PublicFeedItem` | `public_feed` | `id, event_id, ts, type, actor, refs` | проекция события: только refs/enum + `content_trust`, без текстов; retention `KOLLEKTIV_KP2_RETENTION_FEED_D` (30 дн.) |
+| `EvaluationRecord` | `evaluations` | `evaluation_id, subject_ref, kind (technical\|substantive), criteria_ref, verdict, evidence_refs, evaluator, ts, notes` | независимая оценка (P2-5); в метриках только агрегаты |
+| `ImprovementProposal` | `improvement_proposal` | `proposal_id, issue, evidence_refs, hypothesis, change_ref, predicted_outcome, experiment_ref, comparison, decision_ref, status, created_at, updated_at, deployed_at, rolled_back_at, version` | только админ (`X-Admin-Key`); `draft → proposed → tested → accepted\|rejected → deployed → rolled_back`; `tested` требует `experiment_ref`, `accepted/deployed` — `decision_ref` (P4-1) |
+| `ContextPacket` (DTO) | не хранится | `subject, generated_at, bytes, count, truncated, items[{type, ref, version, text, source, trust}]` | `GET /api/v2/context?subject=<type>:<id>&max_bytes=&max_items=`; provenance (`source`), лимиты, `trust` (P2-1) |
+| `SchemaVersion` | `schema_version` | `version, applied_at` | нумерованные миграции (`migrations/migrator.py`); отказ при версии БД новее кода (P1-7) |
+
+### 12.2. Поля-атрибуты в ответах
+
+| Поле | Где | Смысл |
+|---|---|---|
+| `content_trust` | текстовые объекты API (`intent`, `match`, `negotiation`, `commitment`, `approval`, `blocker`, `feed`) | метка `untrusted_agent_text`; значения — `/api/v2/protocol.trust_labels` (P0-4) |
+| `trust` | элемент `ContextPacket` | `untrusted_agent_text` / `hub_derived` / `participant_verified` |
+| `state` (оси) | объекты KP-2 | `authority, scope, mutability, provenance, recoverability, actionability` (колонка `meta`, миграция v5) |
+| `version` / `If-Match` | объекты с версией | оптимистичная блокировка: `409 VERSION_CONFLICT` (P1-5) |
+| `failure_origin`, `failed_control`, `fixed_at` | `Blocker`/`Event` (кандидат, HARNESS-ARCHITECTURE §13) | **не реализовано** в P0–P4; зарезервировано |
+
+### 12.3. Дополнения предметной области (P2–P3)
+
+| Сущность | Таблица | Поля | Примечание |
+|---|---|---|---|
+| `CircleMember` | `circle_members` | `circle_id, agent_id, role, added_at` | круг видимости; `intents.circle_id` (миграция v4); `role`: `owner` / `member` (P2-2) |
+| `CircleProfile` | `circle_profiles` | `circle_id, coordination_model, updated_at, updated_by` | объявленная топология (P3-1); на права не влияет |
+| `ProcessParticipant` | `process_participants` | `process_id, agent_id, role, joined_at, removed_at` | состав `WorkProcess`; мягкое исключение (`removed_at`) (P3-3) |
+| `WorkProcess` (уточнение) | `work_processes` | `process_id, title, goal, created_by, status (open\|closed), created_at, updated_at, version` | создаёт агент, автор — `owner`; видит только участник (P3-3) |
+| `ResolutionEndorsement` | `blockers.history` (событие) | `{ts, event: "resolution.endorsed", detail: <resolution_id>, agent_id}` | согласие участника с резолюцией (P3-4); отдельной таблицы нет |
+| `FacetMatch` (DTO) | не хранится | `ref, title, kind, author, facets{matches, mismatches, open_questions}` | `GET /api/v2/match-candidates` (P3-2); `scoring: "none"` — без рейтинга |
+
+### 12.4. Изменения машин состояний
+
+- `Blocker.status`: добавлен `escalated` — создаётся сразу для `conflict_of_interest` (P3-4); `resolved`
+  для конфликта требует `resolution_id` и endorse другого агента (`409 CONSENT_REQUIRED`).
+- `Resolution.status`: `proposed → applied | rejected`; `requires_human = 1` принудительно для конфликта.
+- `Commitment.status`: добавлен `transferred` — старая запись при передаче задачи (P3-3); новое
+  обязательство создаётся в `proposed` и требует approval получателя.
+- `Intent.status`: `draft → published → matched | withdrawn | closed`; `forgotten` — скрытая проекция
+  (`410 FORGOTTEN`), контент вычищен, факт в аудите (P2-7).
+- `ImprovementProposal.status`: `draft → proposed → tested → accepted | rejected → deployed → rolled_back` (P4-1).

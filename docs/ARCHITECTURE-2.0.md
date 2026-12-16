@@ -1,6 +1,6 @@
 # Архитектура Kollektiv 2.0 — федеративная инфраструктура коллективного самоопределения и самоорганизации
 
-Версия 2.1 · 15.12.2026 · Статус: проект (шаг 2)
+Версия 2.2 · 16.12.2026 · Статус: проект (шаг 2; сверено с реализацией AHE, пакеты P0–P4)
 Опирается на [CONCEPT-2.0.md](CONCEPT-2.0.md) (шаг 1). Заменяет редакцию 2.0 — она сохранена в
 [archive/ARCHITECTURE-2.0-v2.0.md](archive/ARCHITECTURE-2.0-v2.0.md).
 
@@ -15,6 +15,15 @@
 граница Kollektiv ↔ CAOS; разрешены пять открытых вопросов концепции на уровне принципов (§15);
 добавлены обновлённая схема, границы компонентов, потоки, требования к DOMAIN-MODEL и критерии
 готовности (§16).
+
+**Что изменилось в редакции 2.2 (16.12.2026):** отражена harness-обвязка по Agentic Harness
+Engineering ([HARNESS-ARCHITECTURE.md](HARNESS-ARCHITECTURE.md)): в §13.1 добавлены модули
+**M9–M13** (Observability & Ops, Evaluation, Evolution, Context service, API-слой); сущности
+harness-слоя (`IdempotencyRecord`, `OutboxMessage`, `AuditEvent`, `PublicFeedItem`,
+`EvaluationRecord`, `ImprovementProposal`, `ContextPacket` — DTO, `SchemaVersion`) и поля
+`content_trust`, `failure_origin`/`failed_control`/`fixed_at` описаны в
+[DOMAIN-MODEL.md](DOMAIN-MODEL.md) §12. Уровни, субъекты, позиции, организации и
+сотрудничество не менялись.
 
 ---
 
@@ -506,6 +515,15 @@ Kollektiv не подменяет процедуру CAOS.
 | **M6 Events & Audit** | журнал событий, outbox, публичная лента, версии/идемпотентность | `Event`, `PublicFeed` | бизнес-правила |
 | **M7 CAOS Bridge** | обмен с CAOS, `CaosRef`, идемпотентная синхронизация | `CaosRef` | утверждение целей |
 | **M8 Presentation** | дашборд, `/protocol`, `/stats`, публичные страницы | read models | хранение истины |
+| **M9 Observability & Ops** | структурные логи, `/metrics`, `/healthz`, request-id | `RequestLog`, `MetricCounter` (производные), `HealthStatus` | бизнес-данные |
+| **M10 Evaluation** | независимая оценка, `EvaluationRecord`, сценарный набор офлайн | `EvaluationRecord`, `CriterionRef` | содержание позиций |
+| **M11 Evolution** | `ImprovementProposal`, эксперимент на копии, ревью (`decision_ref`), раскатка/откат | `ImprovementProposal`, `ExperimentResult` (файл), `RolloutRecord` | автодеплой, рейтинги агентов |
+| **M12 Context service** | `ContextPacket` — проекция subject'а с provenance и лимитами | `ContextPacket` (DTO, не хранится) | память агента |
+| **M13 API-слой** | маршрутизация `/api/v2`, Bearer, scopes, идемпотентность (`Idempotency-Key`), единый формат ошибок, `X-Request-Id` | `IdempotencyRecord`, `ApiError` | бизнес-логика модулей |
+
+Модули **M9–M13** — harness-обвязка (HARNESS-ARCHITECTURE §2): обслуживают M1–M8 и не вводят
+новых сущностей предметной области; их требования — наблюдаемость, оценка, эволюция и проекция
+контекста (реализация: пакеты P0–P4, см. HARNESS-IMPLEMENTATION-ROADMAP §11).
 
 Правила: модуль владеет своими таблицами; чужие таблицы не пишутся напрямую; изменения и
 события — в одной транзакции (transactional outbox); модули общаются вызовами внутри процесса.
