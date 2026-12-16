@@ -50,3 +50,18 @@
 (новая таблица + изменённые данные + `schema_version` 10) → rollback возвращает схему 9, убирает таблицу,
 метрики равны; прод-БД не тронута (sha до == после); monitor: diff пуст, окно 24 ч (`complete=false`),
 окно 0 ч (`complete=true`), невыполнимый алерт → `attention`/rc 3.
+
+## WAL и откат (важно, 16.12.2026)
+
+- Цель отката (`kp2.db`) — в WAL-режиме. `rollout.py rollback` восстанавливает **на месте** через
+  `sqlite3.backup()` и сразу выполняет `PRAGMA wal_checkpoint(TRUNCATE)`.
+- **Не удаляйте `<db>-wal/-shm` вручную.** Если checkpoint не завершился, восстановленные страницы
+  лежат в `-wal`, и удаление файла «откатывает» восстановление обратно (именно так падал CI на Linux:
+  `schema_version_after` оставался 10). Скрипт больше не трогает `-wal` цели.
+- После восстановления скрипт сверяет `schema_version` и снимок метрик с бэкапом; при расхождении
+  повторяет checkpoint (до 3 попыток) и только затем отдаёт `rolled_back: true`.
+- Перед откатом остановите сервис (`systemctl stop kollektiv-kp2`): на Windows путь упрётся в занятый
+  файл, на Linux возможен `SQLITE_BUSY` при checkpoint.
+- Проверка на обеих ОС: `tests/test_rollout.py` гоняется локально (Windows) и на Linux-клоне
+  (VPS, `git clone` в `/tmp` + `python3 tests/test_rollout.py`) — CI GitHub (ubuntu) ловит
+  Linux-специфику WAL, которой не видно на Windows.
