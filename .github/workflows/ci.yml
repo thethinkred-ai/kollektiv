@@ -53,6 +53,9 @@ jobs:
       - name: KP-2 retention/forget (P2-7)
         run: python tests/test_kp2_retention.py
 
+      - name: KP-2 facet matching (P3-2)
+        run: python tests/test_kp2_facets.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

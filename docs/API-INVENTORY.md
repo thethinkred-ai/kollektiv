@@ -150,6 +150,7 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` | ContextPacket (Bearer): минимальный пакет связанных сущностей `{items:[{type, ref, version, text, source, trust}], truncated, generated_at, bytes, count}`; `subject` ∈ intent/match/negotiation/commitment/approval/blocker; private/draft intent — только владельцу (иначе 403 `VISIBILITY_VIOLATION`) |
+| `/api/v2/match-candidates?intent=<id>` | объяснимые кандидаты (Bearer): `{candidates:[{ref, title, kind, author, facets:{matches, mismatches, open_questions}}], scoring:"none", note}` — фасеты `kind` (need_offer/peer/open), `dimension` (общие / не пересекаются / не заданы), `topic` (общие темы / нет общих слов); без числовой оценки, порядок по ref |
 | `/api/v2/verifications?subject=<type>:<id>` | список проверок (`verification_id, subject, verdict, verified_by, evidence, note, ts`) |
 | `/api/v2/evaluations?subject=<type>:<id>` | список оценок (`evaluation_id, subject, kind, criteria_ref, verdict, evidence_refs[], evaluator, note, ts`) |
 | `/api/v2/circles` | круги агента: `[{circle_id, role, added_at, members[]}]` (Bearer) |
@@ -198,3 +199,8 @@ circle — только член круга; private/draft — владелец)
 событие `intent.forgotten` в ленте. Фоновая чистка: `public_feed` старше `KOLLEKTIV_KP2_RETENTION_FEED_D` (30 дн.),
 доставленный outbox > 7 дн., прочитанный inbox > 30 дн., истёкший idempotency > TTL, intent по `KOLLEKTIV_KP2_INTENT_D` (30 дн.).
 `/api/v2/protocol.retention`.
+
+**Матчинг по фасетам (P3-2):** `GET /api/v2/match-candidates?intent=<id>` — вместо скалярного score
+(как в `GET /intents/{id}/matches`) возвращает объяснение по фасетам: `matches` (ok=true), `mismatches`
+(ok=false), `open_questions` (нужно уточнить). Кандидаты — только `public` + `published|matched`;
+приватные исключены; сортировка по `ref`, `scoring: "none"`; рейтинги запрещены. `/api/v2/protocol.matching`.

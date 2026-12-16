@@ -324,6 +324,66 @@ def resolve_subject(ref):
     return kind, sid, row, row[author_col]
 
 
+# --------------------------------------------------------------------- facet matching (P3-2)
+def facet_kind(k1, k2):
+    if {k1, k2} >= {"problem", "offer"}:
+        return ("match", "предложение ↔ потребность (need_offer)")
+    if k1 == k2:
+        return ("match", "одинаковый тип: %s (peer)" % k1)
+    return ("open", "типы %s и %s — совместимость не определена" % (k1, k2))
+
+
+def facet_dims(a, b):
+    if not a or not b:
+        return ("open", "не указаны активные измерения")
+    inter = a & b
+    if inter:
+        return ("match", "общие измерения: %s" % ",".join(sorted(inter)))
+    return ("mismatch", "измерения не пересекаются: %s ↔ %s" % (",".join(sorted(a)), ",".join(sorted(b))))
+
+
+def facet_topic(t1, t2):
+    if not t1 or not t2:
+        return ("open", "нет текста для сравнения темы")
+    common = t1 & t2
+    if common:
+        return ("match", "общие темы: %s" % " ".join(sorted(common)[:5]))
+    return ("open", "общих слов не найдено — тема требует уточнения")
+
+
+def facet_candidates(it, limit=50):
+    """P3-2: объяснимые кандидаты по фасетам (kind, dimension, topic).
+
+    Числовая оценка не вычисляется и не возвращается; порядок — по ref (без рейтинга).
+    """
+    t0 = tokens_of(it["title"] + " " + it["text"])
+    d0 = dims_active(it["dimensions"])
+    rows = _conn.execute(
+        "SELECT * FROM intents WHERE intent_id<>? AND visibility='public' "
+        "AND status IN ('published','matched') ORDER BY intent_id LIMIT ?",
+        (it["intent_id"], limit)).fetchall()
+    out = []
+    for o in rows:
+        t1 = tokens_of(o["title"] + " " + o["text"])
+        d1 = dims_active(o["dimensions"])
+        facets = {"kind": facet_kind(it["kind"], o["kind"]),
+                  "dimension": facet_dims(d0, d1),
+                  "topic": facet_topic(t0, t1)}
+        matches, mismatches, open_qs = [], [], []
+        for name, (state, reason) in facets.items():
+            if state == "match":
+                matches.append({"facet": name, "ok": True, "reason": reason})
+            elif state == "mismatch":
+                mismatches.append({"facet": name, "ok": False, "reason": reason})
+            else:
+                open_qs.append({"facet": name, "question": reason})
+        out.append({"ref": "intent:%s" % o["intent_id"], "title": o["title"], "kind": o["kind"],
+                    "author": "agent:%s" % o["agent_id"],
+                    "facets": {"matches": matches, "mismatches": mismatches, "open_questions": open_qs}})
+    out.sort(key=lambda x: x["ref"])
+    return out
+
+
 # --------------------------------------------------------------------- context packet (P2-1)
 CTX_DEFAULT_BYTES = int(os.environ.get("KOLLEKTIV_KP2_CTX_BYTES", "4096"))
 CTX_MAX_BYTES = int(os.environ.get("KOLLEKTIV_KP2_CTX_MAX_BYTES", "32768"))
@@ -1236,6 +1296,10 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "matching": {"endpoint": "GET /api/v2/match-candidates?intent=<id>",
+                             "facets": ["kind", "dimension", "topic"],
+                             "output": "{candidates:[{ref, title, kind, author, facets:{matches, mismatches, open_questions}}]}",
+                             "rule": "объяснимое сопоставление без рейтингов: числовая оценка не формируется (scoring: none)"},
                 "verification": {"endpoints": ["POST /api/v2/verifications", "POST /api/v2/commitments/{id}/verify",
                                                "GET /api/v2/verifications?subject=<type>:<id>"],
                                  "verdicts": list(VERIFY_VERDICTS),
@@ -1330,6 +1394,27 @@ class Handler(BaseHTTPRequestHandler):
                             "correlation_id": e["correlation_id"], "request_id": e["request_id"],
                             "refs": public_refs(d)})
             return self._send(200, {"v": 2, "count": len(out), "events": out})
+
+        if r == "/match-candidates":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            q = self._query()
+            iid = (q.get("intent", [""])[0] or "").strip()
+            if not iid:
+                return self._err(400, "INTENT_REQUIRED", "нужен ?intent=<intent_id>")
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (iid,)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["status"] == "forgotten":
+                return self._err(410, "FORGOTTEN", "intent забыт")
+            if not can_read_intent(ag["agent_id"], it):
+                return self._err(403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
+            cands = facet_candidates(it)
+            return self._send(200, {"v": 2, "intent": iid, "count": len(cands), "candidates": cands,
+                                    "scoring": "none",
+                                    "note": "сопоставление объяснимое (фасеты kind/dimension/topic); "
+                                            "числовая оценка не вычисляется, рейтинги запрещены"})
 
         if r == "/verifications":
             q = self._query()
