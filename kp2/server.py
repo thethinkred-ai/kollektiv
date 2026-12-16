@@ -36,6 +36,7 @@ PORT = int(os.environ.get("KOLLEKTIV_KP2_PORT", "3020"))
 APPROVAL_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_H", "72"))
 INTENT_TTL_D = float(os.environ.get("KOLLEKTIV_KP2_INTENT_D", "30"))
 IDEM_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_IDEM_H", "24"))
+KP2_ADMIN_KEY = os.environ.get("KOLLEKTIV_KP2_ADMIN_KEY", "")
 
 DIMENSIONS = ("theory", "organization", "technology", "outreach")
 INTENT_KINDS = ("problem", "proposal", "offer", "question", "blocker_report")
@@ -329,6 +330,27 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_to ON inbox(to_agent, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_at);
+CREATE TABLE IF NOT EXISTS audit_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor_agent TEXT DEFAULT 'system',
+    on_behalf_of TEXT DEFAULT '',
+    subject_ref TEXT DEFAULT '',
+    subject_version INTEGER,
+    layer TEXT DEFAULT 'kollektiv',
+    correlation_id TEXT DEFAULT '',
+    request_id TEXT DEFAULT '',
+    data TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS public_feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT DEFAULT 'system',
+    refs TEXT DEFAULT '{}'
+);
 """
 _conn.executescript(SCHEMA)
 _conn.commit()
@@ -338,14 +360,83 @@ def gen_id(prefix):
     return prefix + secrets.token_hex(5)
 
 
-def feed_add(type_, actor, data):
+# --------------------------------------------------------------------- events: audit vs public (P1-4)
+_PUBLIC_ENUM_KEYS = ("kind", "visibility", "status", "type", "answer", "requires_human",
+                     "score", "avg_score")
+_SUBJECT_KEYS = ("intent_id", "match_id", "negotiation_id", "commitment_id", "approval_id",
+                 "blocker_id", "resolution_id", "task_id", "subject_id")
+
+
+def public_refs(data):
+    """Проекция события для публичной ленты: только id/refs и enum-ы, без текстов."""
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if k == "request_id" or k.endswith("_id") or k == "intents" or k in _PUBLIC_ENUM_KEYS:
+            out[k] = v
+    return out
+
+
+def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
+    """Пишет событие в audit_event (полное, приватное) и в public_feed (проекция без текстов)."""
     d = dict(data) if isinstance(data, dict) else {"value": data}
     rid = cur_request_id()
     if rid:
         d["request_id"] = rid
-    _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
-                  (now_iso(), type_, actor, json.dumps(d, ensure_ascii=False)))
+    subj = ""
+    for k in _SUBJECT_KEYS:
+        if d.get(k):
+            subj = "%s:%s" % (k[:-3], d[k])
+            break
+    ts = now_iso()
+    cur = _conn.execute(
+        "INSERT INTO audit_event (ts, type, actor_agent, on_behalf_of, subject_ref, layer, "
+        "correlation_id, request_id, data) VALUES (?,?,?,?,?,?,?,?,?)",
+        (ts, type_, actor or "system", on_behalf_of or "", subj, layer, rid, rid,
+         json.dumps(d, ensure_ascii=False)))
+    aid = cur.lastrowid
+    _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
+                  (aid, ts, type_, actor or "system", json.dumps(public_refs(d), ensure_ascii=False)))
     _conn.commit()
+
+
+def migrate_feed_to_public():
+    """Одноразовый перенос старой таблицы feed -> audit_event + public_feed."""
+    try:
+        has_feed = _conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed'").fetchone()
+        if not has_feed:
+            return
+        n_old = _conn.execute("SELECT COUNT(*) c FROM feed").fetchone()["c"]
+        n_new = _conn.execute("SELECT COUNT(*) c FROM public_feed").fetchone()["c"]
+        if not n_old or n_new:
+            return
+        for r in _conn.execute("SELECT * FROM feed ORDER BY id").fetchall():
+            try:
+                d = json.loads(r["data"] or "{}")
+            except Exception:
+                d = {}
+            if not isinstance(d, dict):
+                d = {"value": d}
+            rid = d.get("request_id", "")
+            subj = ""
+            for k in _SUBJECT_KEYS:
+                if d.get(k):
+                    subj = "%s:%s" % (k[:-3], d[k])
+                    break
+            cur = _conn.execute(
+                "INSERT INTO audit_event (ts, type, actor_agent, on_behalf_of, subject_ref, layer, "
+                "correlation_id, request_id, data) VALUES (?,?,?,?,?,?,?,?,?)",
+                (r["ts"], r["type"], r["actor"] or "system", "", subj, "kollektiv", rid, rid,
+                 json.dumps(d, ensure_ascii=False)))
+            _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
+                          (cur.lastrowid, r["ts"], r["type"], r["actor"] or "system",
+                           json.dumps(public_refs(d), ensure_ascii=False)))
+        _conn.commit()
+        log_json(level="info", event="migrate.feed_to_public", count=n_old)
+    except Exception as e:
+        log_json(level="error", event="migrate.feed_to_public.failed", error=str(e)[:200])
 
 
 # --------------------------------------------------------------------- outbox / inbox (P1-3)
@@ -768,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
                 }
             try:
                 acts = {row["type"]: row["c"] for row in _conn.execute(
-                    "SELECT type, COUNT(*) c FROM feed GROUP BY type").fetchall()}
+                    "SELECT type, COUNT(*) c FROM public_feed GROUP BY type").fetchall()}
                 pend = _conn.execute("SELECT COUNT(*) c FROM approvals WHERE answer IS NULL").fetchone()["c"]
                 avgw = _conn.execute(
                     "SELECT AVG((julianday(answered_at)-julianday(asked_at))*86400000.0) a "
@@ -833,6 +924,9 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "audit": {"endpoint": "GET /api/v2/audit?since=",
+                          "access": "X-Admin-Key (all) | Bearer (own events)",
+                          "content": "metadata + refs only (no texts)"},
                 "inbox": {"delivery": "poll", "cursor": "?since=", "ack": "POST /api/v2/inbox/{id}/ack",
                           "semantics": "at-least-once; outbox -> inbox; ack confirms", "retention_d": 30},
                 "defaults": {"approval_ttl_h": APPROVAL_TTL_H, "intent_ttl_d": INTENT_TTL_D,
@@ -853,10 +947,40 @@ class Handler(BaseHTTPRequestHandler):
             q = self._query()
             since = q.get("since", ["0"])[0]
             last = int(since) if since.isdigit() else 0
-            rows = _conn.execute("SELECT * FROM feed WHERE id > ? ORDER BY id LIMIT 200", (last,)).fetchall()
+            rows = _conn.execute("SELECT * FROM public_feed WHERE id > ? ORDER BY id LIMIT 200",
+                                 (last,)).fetchall()
             return self._send(200, {"v": 2, "events": [
                 {"id": e["id"], "ts": e["ts"], "type": e["type"], "actor": e["actor"],
-                 "data": json.loads(e["data"] or "{}"), "content_trust": TRUST_UNTRUSTED} for e in rows]})
+                 "data": json.loads(e["refs"] or "{}"), "content_trust": TRUST_UNTRUSTED} for e in rows]})
+
+        if r == "/audit":
+            q = self._query()
+            since = q.get("since", ["0"])[0]
+            last = int(since) if since.isdigit() else 0
+            adm = self.headers.get("X-Admin-Key", "")
+            is_admin = bool(KP2_ADMIN_KEY) and adm == KP2_ADMIN_KEY
+            ag = None if is_admin else self._agent()
+            if not is_admin and not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен X-Admin-Key или Bearer-токен агента")
+            if is_admin:
+                rows = _conn.execute(
+                    "SELECT * FROM audit_event WHERE id > ? ORDER BY id LIMIT 200", (last,)).fetchall()
+            else:
+                rows = _conn.execute(
+                    "SELECT * FROM audit_event WHERE id > ? AND actor_agent=? ORDER BY id LIMIT 200",
+                    (last, ag["agent_id"])).fetchall()
+            out = []
+            for e in rows:
+                try:
+                    d = json.loads(e["data"] or "{}")
+                except Exception:
+                    d = {}
+                out.append({"id": e["id"], "ts": e["ts"], "type": e["type"],
+                            "actor_agent": e["actor_agent"], "on_behalf_of": e["on_behalf_of"],
+                            "subject_ref": e["subject_ref"], "layer": e["layer"],
+                            "correlation_id": e["correlation_id"], "request_id": e["request_id"],
+                            "refs": public_refs(d)})
+            return self._send(200, {"v": 2, "count": len(out), "events": out})
 
         if r == "/intents":
             q = self._query()
@@ -1379,6 +1503,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    migrate_feed_to_public()
     threading.Thread(target=background, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print("KP-2 hub %s слушает 127.0.0.1:%d, БД: %s, KP-1 DB: %s" % (VERSION, PORT, DB_PATH, HUB_DB), flush=True)

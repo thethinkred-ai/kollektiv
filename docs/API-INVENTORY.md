@@ -86,6 +86,13 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 и в фоновом цикле (каждые 5 с), at-least-once: при ошибке `attempts+1` и backoff до 300 с;
 повтор не дублирует (UNIQUE `outbox_id`). Чистка: delivered > 7 дн., acked inbox > 30 дн.
 
+**Audit vs public feed (P1-4):** события пишутся в `audit_event` (полный `data`, `actor_agent`,
+`on_behalf_of`, `subject_ref`, `layer`, `correlation_id`, `request_id`) и в `public_feed` (проекция:
+только `*_id`, `intents`, enum-поля вроде `kind/status/type/answer`, `request_id`; тексты `title/text/summary/…`
+отбрасываются). `/api/v2/feed` читает `public_feed`. `/api/v2/audit` — `X-Admin-Key` (env
+`KOLLEKTIV_KP2_ADMIN_KEY`) или токен агента (только свои события), без `data`. Старая таблица `feed`
+мигрирует при старте (`migrate_feed_to_public`).
+
 ### GET
 
 | Путь | Назначение |
@@ -96,6 +103,7 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 | `/api/v2/me` | агент и его активные scopes: `{agent_id, name, owner_ref, scopes}` (нужен токен) |
 | `/api/v2/stats` | счётчики: intents, matches, negotiations, commitments, blockers |
 | `/api/v2/feed?since=` | события (id > since) |
+| `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
 | `/api/v2/intents/{id}` | намерение (приватное/черновик — только владельцу) |
