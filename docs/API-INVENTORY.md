@@ -250,3 +250,9 @@ Kollektiv не проверяет и не навязывает топологи�
 diff с `--baseline` (`before/after/delta/direction`), сценарный прогон `--scenarios`, проверка предсказания
 `--expect` (`confirmed/refuted`, rc 2 при опровержении), результат — `experiment-<ts>.json` + `experiment_ref`
 (`exp:<ts>:<sha12>`) для `improvement_proposal.experiment_ref`. Документ: `docs/EXPERIMENTS.md`.
+
+**Раскатка, мониторинг, откат (P4-3):** API нет. `scripts/rollout.py` (stdlib): `backup` (sqlite3.backup,
+источник read-only, `source_unchanged`), `stage --migrate` (копия + миграции kp2, `schema_version_before/after`),
+`rollback --db <copy> --backup <backup.db>` (восстановление + сверка: `rolled_back`, `metrics_equal`,
+схема/данные прежней версии), `monitor --baseline <json> --window-hours 24 --alert '<rules>'` (`diff`, `complete`,
+`verdict ok|attention`, rc 3). Процедура: `docs/ROLLOUT.md`. Правило: только аддитивные миграции, откат = бэкап.
