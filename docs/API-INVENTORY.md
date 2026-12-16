@@ -121,6 +121,15 @@ circle — только член круга; private/draft — владелец)
 только круги вызывающего (без токена 401); `visibility=private` — только свои. Не-член: 403 `VISIBILITY_VIOLATION`
 (и в контекст-пакете).
 
+**Оси состояния (P2-3):** у `intent`, `negotiation`, `commitment` в ответах есть объект `state`:
+`{authority, scope, mutability, provenance, recoverability, actionability}` (+ `basis`, если задан).
+Статика (`authority`, `scope`, `basis`, `provenance{actor, on_behalf_of, via, request_id, created_at}`)
+пишется при создании в колонку `meta` (JSON, миграция kp2 v5); `mutability`/`recoverability`/`actionability`
+вычисляются из `status`. `scope`: `public` | `private` | `circle:<id>` | `match:<id>` | `negotiation:<id>`.
+`POST /api/v2/commitments` принимает необязательный `basis`; `POST .../activate` требует непустой `scope`
+(иначе `409 SCOPE_REQUIRED`) — нельзя утвердить обязательство без автора/основания/области.
+
+
 ### GET
 
 | Путь | Назначение |

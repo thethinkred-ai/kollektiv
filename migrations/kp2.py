@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS intents (
     updated_at TEXT NOT NULL,
     expires_at TEXT,
     circle_id TEXT DEFAULT '',
+    meta TEXT DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS circle_members (
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS negotiations (
     created_by TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     closed_at TEXT,
+    meta TEXT DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS commitments (
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS commitments (
     task_id TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    meta TEXT DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS approvals (
@@ -255,9 +258,18 @@ def _add_circles(conn):
         "added_at TEXT NOT NULL, PRIMARY KEY (circle_id, agent_id))")
 
 
+def _add_state_axes(conn):
+    """v5: оси состояния (P2-3) — колонка meta (JSON) у intents/negotiations/commitments."""
+    for t in ("intents", "negotiations", "commitments"):
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % t).fetchall()]
+        if cols and "meta" not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN meta TEXT DEFAULT ''" % t)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
     (3, "audit_public_feed", _migrate_feed),
     (4, "circles", _add_circles),
+    (5, "state_axes", _add_state_axes),
 ]

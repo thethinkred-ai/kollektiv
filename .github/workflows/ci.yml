@@ -41,6 +41,9 @@ jobs:
       - name: KP-2 circle visibility (P2-2)
         run: python tests/test_kp2_circles.py
 
+      - name: KP-2 state axes (P2-3)
+        run: python tests/test_kp2_state_axes.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

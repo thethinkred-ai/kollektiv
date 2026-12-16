@@ -590,6 +590,78 @@ def can_read_intent(actor_agent, it):
     return False
 
 
+# --------------------------------------------------------------------- state axes (P2-3)
+STATE_AXIS_FIELDS = ("authority", "scope", "mutability", "provenance", "recoverability", "actionability")
+
+
+def _row_meta(row):
+    try:
+        m = json.loads(row["meta"] or "{}") if "meta" in row.keys() else {}
+        return m if isinstance(m, dict) else {}
+    except Exception:
+        return {}
+
+
+def make_meta(actor_agent_id, actor_owner, via, scope, basis="", authority=None):
+    """Статическая часть осей состояния (автор, область, основание, provenance) — при создании."""
+    return {"authority": authority or ("agent:%s" % actor_agent_id),
+            "scope": scope or "",
+            "basis": (basis or "")[:200],
+            "provenance": {"actor": "agent:%s" % actor_agent_id,
+                           "on_behalf_of": actor_owner or "",
+                           "via": via,
+                           "request_id": cur_request_id(),
+                           "created_at": now_iso()}}
+
+
+def state_axes(kind, row):
+    """Шесть осей состояния (P2-3): authority, scope, mutability, provenance,
+    recoverability, actionability. Статика — из meta, динамика — из status."""
+    meta = _row_meta(row)
+    status = row["status"] if "status" in row.keys() else ""
+    if kind == "intent":
+        if status == "draft":
+            mut, rec, act = "mutable", "reversible", ["publish", "withdraw"]
+        elif status == "published":
+            mut, rec, act = "mutable", "reversible", ["withdraw"]
+        elif status in ("withdrawn", "expired"):
+            mut, rec, act = "immutable", "compensable", []
+        else:
+            mut, rec, act = "immutable", "irreversible", []
+    elif kind == "negotiation":
+        if status == "open":
+            mut, rec, act = "append-only", "reversible", ["propose", "close"]
+        else:
+            mut, rec, act = "immutable", "irreversible", []
+    elif kind == "commitment":
+        if status == "proposed":
+            mut, rec, act = "mutable", "reversible", ["request-approval"]
+        elif status == "awaiting_approval":
+            mut, rec, act = "mutable", "reversible", ["answer-approval"]
+        elif status == "approved":
+            mut, rec, act = "immutable", "reversible", ["activate"]
+        elif status == "active":
+            mut, rec, act = "immutable", "compensable", []
+        else:
+            mut, rec, act = "immutable", "irreversible", []
+    else:
+        mut, rec, act = "immutable", "irreversible", []
+    prov = meta.get("provenance") or {}
+    if not prov:
+        actor = ""
+        if "agent_id" in row.keys():
+            actor = row["agent_id"]
+        elif "owner_agent_id" in row.keys():
+            actor = row["owner_agent_id"]
+        prov = {"actor": "agent:%s" % actor, "via": "unknown", "request_id": "",
+                "created_at": (row["created_at"] if "created_at" in row.keys() else "")}
+    out = {"authority": meta.get("authority", ""), "scope": meta.get("scope", ""),
+           "mutability": mut, "provenance": prov, "recoverability": rec, "actionability": act}
+    if meta.get("basis"):
+        out["basis"] = meta["basis"]
+    return out
+
+
 def intent_public(it, actor_agent=None):
     can_read = can_read_intent(actor_agent, it)
     return {
@@ -601,6 +673,7 @@ def intent_public(it, actor_agent=None):
         "agent_id": it["agent_id"], "created_at": it["created_at"],
         "updated_at": it["updated_at"], "expires_at": it["expires_at"],
         "version": row_version(it),
+        "state": state_axes("intent", it),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -612,6 +685,7 @@ def commitment_public(c):
         "due": c["due"], "status": c["status"], "approval_id": c["approval_id"],
         "task_id": c["task_id"], "created_at": c["created_at"], "updated_at": c["updated_at"],
         "version": row_version(c),
+        "state": state_axes("commitment", c),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -1078,6 +1152,9 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "state_axes": {"fields": list(STATE_AXIS_FIELDS),
+                               "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
+                               "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
                 "circles": {"visibility": "circle",
                             "rule": "intent с visibility=circle читает только член круга (can_read_intent)",
                             "endpoints": ["GET /api/v2/circles", "POST /api/v2/circles/{id}/members {agent_id, action}"],
@@ -1236,6 +1313,7 @@ class Handler(BaseHTTPRequestHandler):
                 "draft": json.loads(row["draft"] or "{}"), "status": row["status"],
                 "created_at": row["created_at"], "closed_at": row["closed_at"],
                 "version": row_version(row),
+                "state": state_axes("negotiation", row),
                 "content_trust": TRUST_UNTRUSTED}},
                                {"ETag": '"%d"' % row_version(row)})
 
@@ -1379,11 +1457,17 @@ class Handler(BaseHTTPRequestHandler):
                 dims = {}
             iid = gen_id("in_")
             ts = now_iso()
+            intent_meta = make_meta(
+                ag["agent_id"], (ag["owner"] if "owner" in ag.keys() else ""),
+                "POST /api/v2/intents",
+                ("circle:%s" % circle_id) if vis == "circle" else vis,
+                str(b.get("basis", ""))[:200])
             _conn.execute(
-                "INSERT INTO intents (intent_id,agent_id,kind,title,text,dimensions,visibility,circle_id,status,created_at,updated_at,expires_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO intents (intent_id,agent_id,kind,title,text,dimensions,visibility,circle_id,status,created_at,updated_at,expires_at,meta) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (iid, ag["agent_id"], kind, title, text, json.dumps(dims, ensure_ascii=False),
-                 vis, circle_id, "draft", ts, ts, iso_in_days(INTENT_TTL_D)))
+                 vis, circle_id, "draft", ts, ts, iso_in_days(INTENT_TTL_D),
+                 json.dumps(intent_meta, ensure_ascii=False)))
             _conn.commit()
             feed_add("intent.created", ag["agent_id"], {"intent_id": iid, "kind": kind, "title": title, "visibility": vis})
             return self._send(201, {"v": 2, "intent_id": iid, "status": "draft"})
@@ -1515,10 +1599,13 @@ class Handler(BaseHTTPRequestHandler):
             parts = sorted({r_["agent_id"] for r_ in _conn.execute(
                 "SELECT i.agent_id FROM match_intents mi JOIN intents i ON i.intent_id=mi.intent_id WHERE mi.match_id=?",
                 (mid,))})
+            neg_meta = make_meta(ag["agent_id"], (ag["owner"] if "owner" in ag.keys() else ""),
+                                 "POST /api/v2/negotiations", "match:%s" % mid, authority="participants")
             _conn.execute(
-                "INSERT INTO negotiations (negotiation_id,match_id,participants,draft,status,created_by,created_at) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (nid, mid, json.dumps(parts), json.dumps(draft, ensure_ascii=False), "open", ag["agent_id"], now_iso()))
+                "INSERT INTO negotiations (negotiation_id,match_id,participants,draft,status,created_by,created_at,meta) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (nid, mid, json.dumps(parts), json.dumps(draft, ensure_ascii=False), "open", ag["agent_id"], now_iso(),
+                 json.dumps(neg_meta, ensure_ascii=False)))
             _conn.commit()
             feed_add("negotiation.opened", ag["agent_id"], {"negotiation_id": nid, "match_id": mid})
             outbox_notify([p_ for p_ in parts if p_ != ag["agent_id"]], "negotiation.opened",
@@ -1587,11 +1674,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "TEXT_REQUIRED", "нужен text")
             cid = gen_id("cm_")
             ts = now_iso()
+            nid_ref = str(b.get("negotiation_id", ""))[:40]
+            c_basis = str(b.get("basis", "") or "").strip()[:200] or text[:200]
+            cm_meta = make_meta(ag["agent_id"], (ag["owner"] if "owner" in ag.keys() else ""),
+                                "POST /api/v2/commitments",
+                                ("negotiation:%s" % nid_ref) if nid_ref else "", c_basis)
             _conn.execute(
-                "INSERT INTO commitments (commitment_id,negotiation_id,text,owner_agent_id,owner_ref,due,status,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (cid, str(b.get("negotiation_id", ""))[:40], text, ag["agent_id"],
-                 ag["owner"] or ag["name"] or ag["agent_id"], b.get("due"), "proposed", ts, ts))
+                "INSERT INTO commitments (commitment_id,negotiation_id,text,owner_agent_id,owner_ref,due,status,created_at,updated_at,meta) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (cid, nid_ref, text, ag["agent_id"],
+                 ag["owner"] or ag["name"] or ag["agent_id"], b.get("due"), "proposed", ts, ts,
+                 json.dumps(cm_meta, ensure_ascii=False)))
             _conn.commit()
             feed_add("commitment.created", ag["agent_id"], {"commitment_id": cid, "text": text[:120]})
             return self._send(201, {"v": 2, "commitment_id": cid, "status": "proposed"})
@@ -1641,6 +1734,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if c["status"] != "approved":
                 return self._err(409, "APPROVAL_REQUIRED", "активировать можно только approved")
+            if not (state_axes("commitment", c).get("scope") or "").strip():
+                return self._err(409, "SCOPE_REQUIRED",
+                                 "нельзя активировать обязательство без области (negotiation_id)")
             _conn.execute("UPDATE commitments SET status='active', updated_at=?, version=version+1 WHERE commitment_id=?",
                           (now_iso(), c["commitment_id"]))
             _conn.commit()
