@@ -59,6 +59,9 @@ jobs:
       - name: KP-2 declared topology (P3-1)
         run: python tests/test_kp2_topology.py
 
+      - name: KP-2 WorkProcess + transfer (P3-3)
+        run: python tests/test_kp2_process.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

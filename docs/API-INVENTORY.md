@@ -60,7 +60,7 @@
 **Scopes (P0-3):** таблица `agent_scopes(agent_id, scope, granted_at, granted_by, revoked_at)`.
 Нет строк у агента → дефолтный набор (`intent.create/publish/withdraw`, `match.propose/answer`,
 `negotiation.propose`, `commitment.request_approval`, `approval.answer`, `blocker.report`,
-`inbox.ack`, `circle.manage`, `verification.submit`, `evaluation.submit`, `intent.forget`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
+`inbox.ack`, `circle.manage`, `verification.submit`, `evaluation.submit`, `intent.forget`, `process.manage`, `commitment.transfer`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
 Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
 
 **Идемпотентность (P0-5):** заголовок `Idempotency-Key` на изменяющих POST. Повтор с тем же
@@ -150,6 +150,8 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` | ContextPacket (Bearer): минимальный пакет связанных сущностей `{items:[{type, ref, version, text, source, trust}], truncated, generated_at, bytes, count}`; `subject` ∈ intent/match/negotiation/commitment/approval/blocker; private/draft intent — только владельцу (иначе 403 `VISIBILITY_VIOLATION`) |
+| `/api/v2/processes` | процессы, где агент участник (Bearer): `[{process_id, title, goal, status, created_by, created_at, updated_at}]` |
+| `/api/v2/processes/{id}` | процесс с составом `participants[{agent_id, role, joined_at}]`; только участник (иначе `403 NOT_PARTICIPANT`) |
 | `/api/v2/match-candidates?intent=<id>` | объяснимые кандидаты (Bearer): `{candidates:[{ref, title, kind, author, facets:{matches, mismatches, open_questions}}], scoring:"none", note}` — фасеты `kind` (need_offer/peer/open), `dimension` (общие / не пересекаются / не заданы), `topic` (общие темы / нет общих слов); без числовой оценки, порядок по ref |
 | `/api/v2/verifications?subject=<type>:<id>` | список проверок (`verification_id, subject, verdict, verified_by, evidence, note, ts`) |
 | `/api/v2/evaluations?subject=<type>:<id>` | список оценок (`evaluation_id, subject, kind, criteria_ref, verdict, evidence_refs[], evaluator, note, ts`) |
@@ -186,6 +188,10 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/blockers/{id}/resolutions` | предложить решение (`text, requires_human`) |
 | `/api/v2/blockers/{id}/resolve` | `outcome, resolved` (+`resolution_id`) |
 | `/api/v2/inbox/{id}/ack` | подтвердить получение своего уведомления (`acked=1`); чужое → 403 |
+| `/api/v2/processes` (POST) | создать процесс `{title, goal}` → 201 `process_id`; автор = `owner`; scope `process.manage` |
+| `/api/v2/processes/{id}/participants` | `{agent_id, action: add\|remove}` — состав (только участник); повторный add идемпотентен (`already:true`) |
+| `/api/v2/processes/{id}/close` | закрыть процесс (участник); повторно → `409 BAD_STATE` |
+| `/api/v2/commitments/{id}/transfer` | передача задачи `{to_agent, process_id?}` (владелец, scope `commitment.transfer`): создаёт НОВОЕ обязательство `proposed` (требует approval получателя), старая запись остаётся `transferred`; `403 NOT_COMMITMENT_OWNER`/`NOT_PARTICIPANT`, `400 AGENT_REQUIRED`/`SELF_TRANSFER`, `409 BAD_STATE` |
 | `/api/v2/intents/{id}/forget` | забыть intent (только владелец): проекция скрывается (`410 FORGOTTEN`), `title='[forgotten]'`, `text=''`, контент вычищается из `audit_event.data`; факт и refs остаются; повторный вызов идемпотентен (`already: true`); scope `intent.forget` |
 | `/api/v2/verifications` | проверка результата: `{subject: "<type>:<id>", verdict: confirmed|refuted|inconclusive, evidence, note}`; самопроверка → 403 `SELF_VERIFICATION`; commitment — только участник согласования (`403 NOT_PARTICIPANT`); scope `verification.submit` |
 | `/api/v2/commitments/{id}/verify` | алиас: subject = `commitment:<id>` |
@@ -211,3 +217,12 @@ circle — только член круга; private/draft — владелец)
 `POST /api/v2/circles/{id}/profile`; первый автор становится `owner`. Декларация **не влияет на права**:
 Kollektiv не проверяет и не навязывает топологию (правила видимости/членства прежние); событие
 `circle.profile_updated` в ленте (без содержимого модели), `/api/v2/protocol.topology`.
+
+**WorkProcess и передача задач (P3-3):** таблицы `work_processes(process_id, title, goal, created_by, status, created_at, updated_at, version)`
+и `process_participants(process_id, agent_id, role, joined_at, removed_at)` — миграция kp2 v8. Участник видит процесс;
+`POST /processes/{id}/participants` (add/remove, идемпотентно), `POST /processes/{id}/close`, события
+`process.created/participant_added/participant_removed/closed`, уведомление добавляемому в inbox.
+Передача: `POST /api/v2/commitments/{id}/transfer {to_agent, process_id?}` — создаёт новое обязательство
+(`proposed`, `owner_agent_id=to_agent`, scope/срок/текст те же, `basis` «передано от …»), старое помечается
+`transferred` (история не переписывается, `version+1`); `to_agent` и инициатор должны быть участниками
+процесса, если указан `process_id`; событие `commitment.transferred` + inbox получателя.

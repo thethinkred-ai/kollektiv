@@ -83,6 +83,7 @@ DEFAULT_SCOPES = (
     "circle.manage",
     "verification.submit", "evaluation.submit",
     "intent.forget",
+    "process.manage", "commitment.transfer",
     "task.claim", "task.result",
 )
 
@@ -106,6 +107,9 @@ POST_SCOPE_RULES = (
     (re.compile(r"/verifications"), "verification.submit"),
     (re.compile(r"/commitments/[\w]+/verify"), "verification.submit"),
     (re.compile(r"/intents/[\w]+/forget"), "intent.forget"),
+    (re.compile(r"/processes"), "process.manage"),
+    (re.compile(r"/processes/[\w]+/(participants|close)"), "process.manage"),
+    (re.compile(r"/commitments/[\w]+/transfer"), "commitment.transfer"),
     (re.compile(r"/evaluations"), "evaluation.submit"),
 )
 
@@ -669,6 +673,14 @@ def circle_member(agent_id, circle_id):
         return False
     return bool(_conn.execute("SELECT 1 FROM circle_members WHERE circle_id=? AND agent_id=?",
                               (circle_id, agent_id)).fetchone())
+
+
+def process_participant(process_id, agent_id):
+    if not process_id or not agent_id:
+        return False
+    return bool(_conn.execute(
+        "SELECT 1 FROM process_participants WHERE process_id=? AND agent_id=? AND removed_at IS NULL",
+        (process_id, agent_id)).fetchone())
 
 
 def circle_members_count(circle_id):
@@ -1332,6 +1344,15 @@ class Handler(BaseHTTPRequestHandler):
                 "state_axes": {"fields": list(STATE_AXIS_FIELDS),
                                "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
                                "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
+                "processes": {"endpoints": ["POST /api/v2/processes", "GET /api/v2/processes",
+                                            "GET /api/v2/processes/{id}",
+                                            "POST /api/v2/processes/{id}/participants",
+                                            "POST /api/v2/processes/{id}/close",
+                                            "POST /api/v2/commitments/{id}/transfer"],
+                              "rule": "участник видит процесс (403 NOT_PARTICIPANT иначе); передача задачи создаёт новое "
+                                      "обязательство (proposed, требует approval получателя) и не меняет историю: старая "
+                                      "запись остаётся со статусом transferred; to_agent — участник процесса, если process_id указан",
+                              "scopes": ["process.manage", "commitment.transfer"]},
                 "topology": {"field": "coordination_model",
                              "endpoints": ["GET /api/v2/circles/{id}/profile", "POST /api/v2/circles/{id}/profile"],
                              "rule": "декларация круга (свободный текст или объект); Kollektiv не проверяет топологию и не навязывает модель координации; на права не влияет"},
@@ -1417,6 +1438,40 @@ class Handler(BaseHTTPRequestHandler):
                             "correlation_id": e["correlation_id"], "request_id": e["request_id"],
                             "refs": public_refs(d)})
             return self._send(200, {"v": 2, "count": len(out), "events": out})
+
+        if r == "/processes":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            rows = _conn.execute(
+                "SELECT p.* FROM work_processes p JOIN process_participants pp ON pp.process_id=p.process_id "
+                "WHERE pp.agent_id=? AND pp.removed_at IS NULL ORDER BY p.process_id",
+                (ag["agent_id"],)).fetchall()
+            out = [{"process_id": p["process_id"], "title": p["title"], "goal": p["goal"],
+                    "status": p["status"], "created_by": p["created_by"],
+                    "created_at": p["created_at"], "updated_at": p["updated_at"]} for p in rows]
+            return self._send(200, {"v": 2, "count": len(out), "processes": out})
+
+        m = re.fullmatch(r"/processes/([\w]+)", r)
+        if m:
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            p = _conn.execute("SELECT * FROM work_processes WHERE process_id=?", (m.group(1),)).fetchone()
+            if not p:
+                return self._err(404, "NOT_FOUND", "процесс не найден")
+            if not process_participant(p["process_id"], ag["agent_id"]):
+                return self._err(403, "NOT_PARTICIPANT", "участник видит процесс")
+            parts = [{"agent_id": x["agent_id"], "role": x["role"], "joined_at": x["joined_at"]}
+                     for x in _conn.execute(
+                         "SELECT * FROM process_participants WHERE process_id=? AND removed_at IS NULL "
+                         "ORDER BY agent_id", (p["process_id"],)).fetchall()]
+            return self._send(200, {"v": 2, "process": {
+                "process_id": p["process_id"], "title": p["title"], "goal": p["goal"],
+                "status": p["status"], "created_by": p["created_by"],
+                "created_at": p["created_at"], "updated_at": p["updated_at"],
+                "version": row_version(p), "participants": parts},
+                "content_trust": TRUST_UNTRUSTED})
 
         if r == "/match-candidates":
             ag = self._agent()
@@ -1673,6 +1728,139 @@ class Handler(BaseHTTPRequestHandler):
             _conn.commit()
             feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
             return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
+
+        # ---- WorkProcess: динамические группы (P3-3)
+        if r == "/processes":
+            if not need_agent():
+                return
+            b = self._body() or {}
+            title = str(b.get("title", "")).strip()[:200]
+            goal = str(b.get("goal", ""))[:1000]
+            if not title:
+                return self._err(400, "TITLE_REQUIRED", "нужен title")
+            pid = gen_id("wp_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO work_processes (process_id,title,goal,created_by,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?)", (pid, title, goal, ag["agent_id"], "open", ts, ts))
+            _conn.execute(
+                "INSERT INTO process_participants (process_id, agent_id, role, joined_at) VALUES (?,?,?,?)",
+                (pid, ag["agent_id"], "owner", ts))
+            _conn.commit()
+            feed_add("process.created", ag["agent_id"], {"process_id": pid})
+            return self._send(201, {"v": 2, "process_id": pid, "status": "open"})
+
+        m = re.fullmatch(r"/processes/([\w]+)/participants", r)
+        if m:
+            if not need_agent():
+                return
+            pid = m.group(1)
+            p = _conn.execute("SELECT * FROM work_processes WHERE process_id=?", (pid,)).fetchone()
+            if not p:
+                return self._err(404, "NOT_FOUND", "процесс не найден")
+            if not process_participant(pid, ag["agent_id"]):
+                return self._err(403, "NOT_PARTICIPANT", "только участник процесса")
+            b = self._body() or {}
+            target = str(b.get("agent_id", "")).strip()[:60]
+            action = str(b.get("action", "add")).strip() or "add"
+            if action not in ("add", "remove"):
+                return self._err(400, "BAD_ACTION", "action ∈ add|remove")
+            if not target:
+                return self._err(400, "AGENT_REQUIRED", "нужен agent_id")
+            ts = now_iso()
+            if action == "add":
+                if process_participant(pid, target):
+                    return self._send(200, {"v": 2, "process_id": pid, "agent_id": target,
+                                            "member": True, "already": True})
+                _conn.execute(
+                    "INSERT OR REPLACE INTO process_participants (process_id, agent_id, role, joined_at, removed_at) "
+                    "VALUES (?,?,?,?,NULL)", (pid, target, "participant", ts))
+                _conn.commit()
+                feed_add("process.participant_added", ag["agent_id"], {"process_id": pid, "agent_id": target})
+                outbox_notify([target], "process.participant_added", {"process_id": pid}, ref=pid)
+                return self._send(200, {"v": 2, "process_id": pid, "agent_id": target, "member": True})
+            cur = _conn.execute(
+                "UPDATE process_participants SET removed_at=? WHERE process_id=? AND agent_id=? AND removed_at IS NULL",
+                (ts, pid, target))
+            if cur.rowcount == 0:
+                return self._err(404, "NOT_FOUND", "не участник процесса")
+            _conn.commit()
+            feed_add("process.participant_removed", ag["agent_id"], {"process_id": pid, "agent_id": target})
+            return self._send(200, {"v": 2, "process_id": pid, "agent_id": target, "member": False})
+
+        m = re.fullmatch(r"/processes/([\w]+)/close", r)
+        if m:
+            if not need_agent():
+                return
+            pid = m.group(1)
+            p = _conn.execute("SELECT * FROM work_processes WHERE process_id=?", (pid,)).fetchone()
+            if not p:
+                return self._err(404, "NOT_FOUND", "процесс не найден")
+            if not process_participant(pid, ag["agent_id"]):
+                return self._err(403, "NOT_PARTICIPANT", "только участник процесса")
+            if p["status"] != "open":
+                return self._err(409, "BAD_STATE", "процесс уже закрыт")
+            _conn.execute("UPDATE work_processes SET status='closed', updated_at=?, version=version+1 WHERE process_id=?",
+                          (now_iso(), pid))
+            _conn.commit()
+            feed_add("process.closed", ag["agent_id"], {"process_id": pid})
+            return self._send(200, {"v": 2, "process_id": pid, "status": "closed"})
+
+        # ---- передача обязательства (P3-3): новое обязательство + история не меняется
+        m = re.fullmatch(r"/commitments/([\w]+)/transfer", r)
+        if m:
+            if not need_agent():
+                return
+            c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not c:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            if c["owner_agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_COMMITMENT_OWNER", "чужое обязательство")
+            if self._check_version(c):
+                return
+            b = self._body() or {}
+            to_agent = str(b.get("to_agent", "")).strip()[:60]
+            if not to_agent:
+                return self._err(400, "AGENT_REQUIRED", "нужен to_agent")
+            if to_agent == c["owner_agent_id"]:
+                return self._err(400, "SELF_TRANSFER", "передача самому себе не требуется")
+            if c["status"] not in ("proposed", "approved", "active"):
+                return self._err(409, "BAD_STATE", "передать можно proposed|approved|active")
+            proc = str(b.get("process_id", "")).strip()[:60]
+            if proc:
+                pr = _conn.execute("SELECT * FROM work_processes WHERE process_id=?", (proc,)).fetchone()
+                if not pr:
+                    return self._err(404, "NOT_FOUND", "процесс не найден")
+                if not process_participant(proc, ag["agent_id"]) or not process_participant(proc, to_agent):
+                    return self._err(403, "NOT_PARTICIPANT", "участники передачи — участники процесса")
+            nid_new = gen_id("cm_")
+            ts = now_iso()
+            basis = ("передано от %s (%s)%s" % (c["owner_agent_id"], c["commitment_id"],
+                                                 (", процесс " + proc) if proc else ""))[:200]
+            meta = {"authority": "agent:%s" % to_agent,
+                    "scope": ("negotiation:%s" % c["negotiation_id"]) if c["negotiation_id"] else "",
+                    "basis": basis,
+                    "provenance": {"actor": "agent:%s" % ag["agent_id"], "on_behalf_of": "",
+                                   "via": "transfer from commitment:%s" % c["commitment_id"],
+                                   "request_id": cur_request_id(), "created_at": ts}}
+            _conn.execute(
+                "INSERT INTO commitments (commitment_id,negotiation_id,text,owner_agent_id,owner_ref,due,status,"
+                "created_at,updated_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (nid_new, c["negotiation_id"], c["text"], to_agent, to_agent, c["due"], "proposed", ts, ts,
+                 json.dumps(meta, ensure_ascii=False)))
+            _conn.execute(
+                "UPDATE commitments SET status='transferred', updated_at=?, version=version+1 WHERE commitment_id=?",
+                (ts, c["commitment_id"]))
+            _conn.commit()
+            feed_add("commitment.transferred", ag["agent_id"],
+                     {"commitment_id": c["commitment_id"], "new_commitment_id": nid_new,
+                      "to_agent": to_agent, "process_id": proc})
+            outbox_notify([to_agent], "commitment.transferred",
+                          {"commitment_id": nid_new, "from_commitment_id": c["commitment_id"],
+                           "from": ag["agent_id"]}, ref=nid_new)
+            return self._send(200, {"v": 2, "from_commitment_id": c["commitment_id"],
+                                    "commitment_id": nid_new, "to_agent": to_agent,
+                                    "status": "proposed", "process_id": proc or None})
 
         # ---- профиль круга: объявленная топология (P3-1)
         m = re.fullmatch(r"/circles/([\w-]+)/profile", r)

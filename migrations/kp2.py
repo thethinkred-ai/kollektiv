@@ -207,6 +207,25 @@ CREATE TABLE IF NOT EXISTS circle_profiles (
     updated_at TEXT NOT NULL,
     updated_by TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS work_processes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    process_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    goal TEXT DEFAULT '',
+    created_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS process_participants (
+    process_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT DEFAULT 'participant',
+    joined_at TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (process_id, agent_id)
+);
 CREATE TABLE IF NOT EXISTS public_feed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL,
@@ -322,6 +341,23 @@ def _add_circle_profiles(conn):
         "updated_at TEXT NOT NULL, updated_by TEXT DEFAULT '')")
 
 
+_PROCESS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS work_processes ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, process_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, "
+    "goal TEXT DEFAULT '', created_by TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', "
+    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS process_participants ("
+    "process_id TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT DEFAULT 'participant', "
+    "joined_at TEXT NOT NULL, removed_at TEXT, PRIMARY KEY (process_id, agent_id))",
+)
+
+
+def _add_processes(conn):
+    """v8: динамические группы — WorkProcess и участники (P3-3)."""
+    for sql in _PROCESS_SCHEMA:
+        conn.execute(sql)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -330,4 +366,5 @@ MIGRATIONS = [
     (5, "state_axes", _add_state_axes),
     (6, "verification_evaluation", _add_verify_eval),
     (7, "circle_profiles", _add_circle_profiles),
+    (8, "work_processes", _add_processes),
 ]
