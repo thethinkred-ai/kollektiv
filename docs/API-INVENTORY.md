@@ -235,3 +235,12 @@ Kollektiv не проверяет и не навязывает топологи�
 (иначе `409 CONSENT_REQUIRED`); событие `blocker.resolution_endorsed`; после согласия resolve → `resolved`,
 резолюция `applied`, history фиксирует `resolution.endorsed` и `resolved`; обычные блокеры (не конфликт)
 закрываются как раньше. `/api/v2/protocol.conflict_escalation`.
+
+**ImprovementProposal (P4-1):** админ-эндпоинты (`X-Admin-Key`, env `KOLLEKTIV_KP2_ADMIN_KEY`):
+`POST /api/v2/admin/improvements` `{issue, evidence_refs[], hypothesis, predicted_outcome, change_ref?, …}`
+(обязательны issue/evidence_refs/hypothesis/predicted_outcome → `400 *_REQUIRED`), `GET /api/v2/admin/improvements[?status=]`,
+`GET /api/v2/admin/improvements/{id}`, `POST …/improvements/{id}/transition {to, experiment_ref?, decision_ref?, comparison?}`.
+Жизненный цикл: `draft → proposed → tested → accepted|rejected → deployed → rolled_back`; `tested` требует
+`experiment_ref` (`400 EXPERIMENT_REQUIRED`), `accepted`/`deployed` требуют `decision_ref` (ревью обязательно,
+`400 DECISION_REQUIRED`), недопустимый переход → `409 BAD_STATE`. Таблица `improvement_proposal` (миграция kp2 v9),
+`deployed_at`/`rolled_back_at`, события `improvement.created/{status}` в ленте (без текстов гипотез), `/api/v2/protocol.improvements`.

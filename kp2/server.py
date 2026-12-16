@@ -309,6 +309,17 @@ _VERIFY_SUBJECTS = {"commitment": ("commitments", "commitment_id", "owner_agent_
                     "intent": ("intents", "intent_id", "agent_id"),
                     "negotiation": ("negotiations", "negotiation_id", "created_by"),
                     "blocker": ("blockers", "blocker_id", "detected_by")}
+# P4-1: жизненный цикл ImprovementProposal
+IMPROVEMENT_STATUSES = ("draft", "proposed", "tested", "accepted", "rejected", "deployed", "rolled_back")
+IMPROVEMENT_TRANSITIONS = {
+    "draft": ("proposed",),
+    "proposed": ("tested",),
+    "tested": ("accepted", "rejected"),
+    "accepted": ("deployed",),
+    "deployed": ("rolled_back",),
+    "rejected": (),
+    "rolled_back": (),
+}
 VERIFY_VERDICTS = ("confirmed", "refuted", "inconclusive")
 EVAL_KINDS = ("technical", "content", "process")
 EVAL_VERDICTS = ("pass", "fail", "partial")
@@ -1029,6 +1040,18 @@ class Handler(BaseHTTPRequestHandler):
             payload.update(extra)
         return self._send(code, payload)
 
+    def _admin_ok(self):
+        """P4-1/P1-4: админ-доступ по X-Admin-Key. None -> ok, иначе отправляет ошибку и True."""
+        k = self.headers.get("X-Admin-Key", "")
+        if not KP2_ADMIN_KEY:
+            self._err(503, "ADMIN_DISABLED", "админ-эндпоинты выключены (KOLLEKTIV_KP2_ADMIN_KEY не задан)")
+            return True
+        if k != KP2_ADMIN_KEY:
+            self._err(401 if not k else 403, "ADMIN_REQUIRED" if not k else "BAD_ADMIN_KEY",
+                      "нужен X-Admin-Key" if not k else "неверный админ-ключ")
+            return True
+        return False
+
     # ---- P1-5: версии объектов / If-Match
     def _expected_version(self, body):
         h = (self.headers.get("If-Match") or "").strip()
@@ -1347,6 +1370,16 @@ class Handler(BaseHTTPRequestHandler):
                 "state_axes": {"fields": list(STATE_AXIS_FIELDS),
                                "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
                                "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
+                "improvements": {"endpoints": ["POST /api/v2/admin/improvements",
+                                               "GET /api/v2/admin/improvements",
+                                               "GET /api/v2/admin/improvements/{id}",
+                                               "POST /api/v2/admin/improvements/{id}/transition"],
+                                 "access": "X-Admin-Key",
+                                 "statuses": list(IMPROVEMENT_STATUSES),
+                                 "transitions": {k: list(v) for k, v in IMPROVEMENT_TRANSITIONS.items()},
+                                 "rule": "обязательны issue, evidence_refs, hypothesis, predicted_outcome; tested требует "
+                                         "experiment_ref; accepted/deployed требуют decision_ref (ревью обязательно); "
+                                         "без автодеплоя — переходы делает человек-админ"},
                 "conflict_escalation": {"type": "conflict_of_interest",
                                         "rule": "создание -> status escalated + событие blocker.escalated; "
                                                 "резолюция принудительно requires_human=1; resolve(resolved=true) требует "
@@ -1446,6 +1479,51 @@ class Handler(BaseHTTPRequestHandler):
                             "correlation_id": e["correlation_id"], "request_id": e["request_id"],
                             "refs": public_refs(d)})
             return self._send(200, {"v": 2, "count": len(out), "events": out})
+
+        if r == "/admin/improvements":
+            if self._admin_ok():
+                return
+            q = self._query()
+            st_ = (q.get("status", [""])[0] or "").strip()
+            if st_:
+                rows = _conn.execute("SELECT * FROM improvement_proposal WHERE status=? ORDER BY id DESC LIMIT 200",
+                                     (st_,)).fetchall()
+            else:
+                rows = _conn.execute("SELECT * FROM improvement_proposal ORDER BY id DESC LIMIT 200").fetchall()
+            out = []
+            for x in rows:
+                try:
+                    er = json.loads(x["evidence_refs"] or "[]")
+                except Exception:
+                    er = []
+                out.append({"proposal_id": x["proposal_id"], "issue": x["issue"], "evidence_refs": er,
+                            "hypothesis": x["hypothesis"], "change_ref": x["change_ref"],
+                            "predicted_outcome": x["predicted_outcome"], "experiment_ref": x["experiment_ref"],
+                            "comparison": x["comparison"], "decision_ref": x["decision_ref"],
+                            "status": x["status"], "created_at": x["created_at"],
+                            "updated_at": x["updated_at"], "deployed_at": x["deployed_at"],
+                            "rolled_back_at": x["rolled_back_at"], "version": row_version(x)})
+            return self._send(200, {"v": 2, "count": len(out), "improvements": out})
+
+        m = re.fullmatch(r"/admin/improvements/([\w]+)", r)
+        if m:
+            if self._admin_ok():
+                return
+            x = _conn.execute("SELECT * FROM improvement_proposal WHERE proposal_id=?", (m.group(1),)).fetchone()
+            if not x:
+                return self._err(404, "NOT_FOUND", "предложение не найдено")
+            try:
+                er = json.loads(x["evidence_refs"] or "[]")
+            except Exception:
+                er = []
+            return self._send(200, {"v": 2, "improvement": {
+                "proposal_id": x["proposal_id"], "issue": x["issue"], "evidence_refs": er,
+                "hypothesis": x["hypothesis"], "change_ref": x["change_ref"],
+                "predicted_outcome": x["predicted_outcome"], "experiment_ref": x["experiment_ref"],
+                "comparison": x["comparison"], "decision_ref": x["decision_ref"],
+                "status": x["status"], "created_at": x["created_at"], "updated_at": x["updated_at"],
+                "deployed_at": x["deployed_at"], "rolled_back_at": x["rolled_back_at"],
+                "version": row_version(x)}})
 
         if r == "/processes":
             ag = self._agent()
@@ -1736,6 +1814,74 @@ class Handler(BaseHTTPRequestHandler):
             _conn.commit()
             feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
             return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
+
+        # ---- ImprovementProposal (P4-1): только админ
+        if r == "/admin/improvements":
+            if self._admin_ok():
+                return
+            b = self._body() or {}
+            issue = str(b.get("issue", "")).strip()[:500]
+            if not issue:
+                return self._err(400, "ISSUE_REQUIRED", "нужен issue (наблюдение/проблема)")
+            ev = b.get("evidence_refs")
+            if isinstance(ev, str):
+                ev = [ev]
+            if not isinstance(ev, list):
+                ev = []
+            ev = [str(x)[:200] for x in ev if str(x).strip()][:20]
+            if not ev:
+                return self._err(400, "EVIDENCE_REQUIRED", "нужен evidence_refs (непустой список ссылок)")
+            hypothesis = str(b.get("hypothesis", "")).strip()[:1000]
+            if not hypothesis:
+                return self._err(400, "HYPOTHESIS_REQUIRED", "нужен hypothesis")
+            predicted = str(b.get("predicted_outcome", "")).strip()[:1000]
+            if not predicted:
+                return self._err(400, "PREDICTION_REQUIRED", "нужен predicted_outcome (предсказание)")
+            pid_ = gen_id("im_")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO improvement_proposal (proposal_id,issue,evidence_refs,hypothesis,change_ref,"
+                "predicted_outcome,experiment_ref,comparison,decision_ref,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid_, issue, json.dumps(ev, ensure_ascii=False), hypothesis,
+                 str(b.get("change_ref", ""))[:300], predicted,
+                 str(b.get("experiment_ref", ""))[:300], str(b.get("comparison", ""))[:500],
+                 "", "draft", ts, ts))
+            _conn.commit()
+            feed_add("improvement.created", "admin", {"proposal_id": pid_})
+            return self._send(201, {"v": 2, "proposal_id": pid_, "status": "draft"})
+
+        m = re.fullmatch(r"/admin/improvements/([\w]+)/transition", r)
+        if m:
+            if self._admin_ok():
+                return
+            x = _conn.execute("SELECT * FROM improvement_proposal WHERE proposal_id=?", (m.group(1),)).fetchone()
+            if not x:
+                return self._err(404, "NOT_FOUND", "предложение не найдено")
+            b = self._body() or {}
+            to = str(b.get("to", "")).strip()
+            if to not in IMPROVEMENT_STATUSES:
+                return self._err(400, "BAD_STATUS", "to ∈ %s" % (IMPROVEMENT_STATUSES,))
+            cur = x["status"]
+            if to not in IMPROVEMENT_TRANSITIONS.get(cur, ()):
+                return self._err(409, "BAD_STATE", "переход %s → %s недопустим" % (cur, to))
+            ts = now_iso()
+            exp_ref = str(b.get("experiment_ref", "") or x["experiment_ref"] or "")[:300]
+            dec_ref = str(b.get("decision_ref", "") or x["decision_ref"] or "")[:300]
+            if to == "tested" and not exp_ref:
+                return self._err(400, "EXPERIMENT_REQUIRED", "для tested нужен experiment_ref")
+            if to == "accepted" and not dec_ref:
+                return self._err(400, "DECISION_REQUIRED", "без ревью (decision_ref) нельзя принять/deployed")
+            _conn.execute(
+                "UPDATE improvement_proposal SET status=?, experiment_ref=?, decision_ref=?, "
+                "comparison=COALESCE(NULLIF(?, ''), comparison), updated_at=?, version=version+1, "
+                "deployed_at=CASE WHEN ?='deployed' THEN ? ELSE deployed_at END, "
+                "rolled_back_at=CASE WHEN ?='rolled_back' THEN ? ELSE rolled_back_at END "
+                "WHERE proposal_id=?",
+                (to, exp_ref, dec_ref, str(b.get("comparison", ""))[:500], ts, to, ts, to, ts, m.group(1)))
+            _conn.commit()
+            feed_add("improvement.%s" % to, "admin", {"proposal_id": m.group(1)})
+            return self._send(200, {"v": 2, "proposal_id": m.group(1), "status": to})
 
         # ---- WorkProcess: динамические группы (P3-3)
         if r == "/processes":

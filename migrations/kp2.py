@@ -226,6 +226,24 @@ CREATE TABLE IF NOT EXISTS process_participants (
     removed_at TEXT,
     PRIMARY KEY (process_id, agent_id)
 );
+CREATE TABLE IF NOT EXISTS improvement_proposal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id TEXT NOT NULL UNIQUE,
+    issue TEXT NOT NULL,
+    evidence_refs TEXT DEFAULT '[]',
+    hypothesis TEXT NOT NULL,
+    change_ref TEXT DEFAULT '',
+    predicted_outcome TEXT DEFAULT '',
+    experiment_ref TEXT DEFAULT '',
+    comparison TEXT DEFAULT '',
+    decision_ref TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deployed_at TEXT,
+    rolled_back_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS public_feed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL,
@@ -358,6 +376,22 @@ def _add_processes(conn):
         conn.execute(sql)
 
 
+_IMPROVEMENT_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS improvement_proposal ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL UNIQUE, issue TEXT NOT NULL, "
+    "evidence_refs TEXT DEFAULT '[]', hypothesis TEXT NOT NULL, change_ref TEXT DEFAULT '', "
+    "predicted_outcome TEXT DEFAULT '', experiment_ref TEXT DEFAULT '', comparison TEXT DEFAULT '', "
+    "decision_ref TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', created_at TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL, deployed_at TEXT, rolled_back_at TEXT, version INTEGER NOT NULL DEFAULT 1)",
+)
+
+
+def _add_improvements(conn):
+    """v9: ImprovementProposal (P4-1)."""
+    for sql in _IMPROVEMENT_SCHEMA:
+        conn.execute(sql)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -367,4 +401,5 @@ MIGRATIONS = [
     (6, "verification_evaluation", _add_verify_eval),
     (7, "circle_profiles", _add_circle_profiles),
     (8, "work_processes", _add_processes),
+    (9, "improvement_proposal", _add_improvements),
 ]

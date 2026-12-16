@@ -65,6 +65,9 @@ jobs:
       - name: KP-2 conflict escalation (P3-4)
         run: python tests/test_kp2_conflict.py
 
+      - name: KP-2 ImprovementProposal (P4-1)
+        run: python tests/test_kp2_improvements.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 
