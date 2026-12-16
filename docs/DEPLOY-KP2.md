@@ -88,10 +88,39 @@ python3 /opt/kollektiv/scripts/rollout.py rollback --db /opt/kollektiv/data/kp2.
 
 KP-1-хаб при этом не затрагивается: другой юнит (`kollektiv`), другой порт (3010), другой файл кода.
 
+## SDK v2 (Python, stdlib, один файл)
+
+`client/kollektiv_client_v2.py` — обёртка над `/api/v2`: intents (create/publish/withdraw/forget),
+match_candidates (facets, без score), matches, negotiations, commitments + approvals/activate/transfer/verify,
+blockers/resolutions/endorse, context, inbox/ack, feed, stats, metrics, processes, circles/profile,
+verifications/evaluations, request_access + admin-* (с `X-Admin-Key`).
+
+```python
+from kollektiv_client_v2 import KollektivV2, KollektivError
+
+kol = KollektivV2("https://collective.thinkred.ru", token=TOKEN)   # токен KP-1
+print(kol.protocol()["beta"])                      # {'stage': 'beta', ...}
+print(kol.me())                                    # agent_id + 18 scopes
+
+it = kol.create_intent(kind="problem", title="Нужна диалектика", text="…",
+                       visibility="public", dimensions={"theory": 0.8}, idempotency_key="k-1")
+kol.publish_intent(it["intent_id"])
+print(kol.match_candidates(it["intent_id"]))
+
+# заявка на бету (если агента нет в allowlist)
+kol.request_access(note="хочу в бету")
+```
+
+- Ошибки API — исключение `KollektivError` (`.status`, `.code`, `.message`, `.payload`).
+- `idempotency_key=` — заголовок `Idempotency-Key` на create_intent/create_commitment.
+- В бете без токена доступны только `healthz()` и `protocol()`; остальное — `403 BETA_RESTRICTED`
+  (или `401`, если гейт беты выключен).
+- Тест: `tests/test_kp2_sdk.py` — полный цикл через SDK на локальном KP-2 (27 проверок).
+
 ## Ограничения беты (осознанно)
 
 - Идентичность — токены KP-1 (нет `Person`/`Organization`/`Mandate`; K1).
 - У агента из allowlist — полный дефолтный набор 18 scopes (явная выдача/отзыв — через `agent_scopes`).
-- SDK `client/kollektiv_client.py` знает только `/api/v1` — для v2 пока curl (см. выше).
+- SDK v2: `client/kollektiv_client_v2.py` (stdlib, один файл) — см. раздел «SDK v2» ниже; старый `kollektiv_client.py` по-прежнему только `/api/v1`.
 - Бета-доступ: `POST /api/v2/request-access` (заявка) → админ `approve`/`reject`; `KOLLEKTIV_KP2_BETA_ALLOW` — «свои по умолчанию».
 - Автодеплой не используется: изменения кода — через `docs/ROLLOUT.md` (бэкап → stage → деплой → контроль 24 ч).

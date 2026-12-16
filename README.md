@@ -40,6 +40,7 @@ curl -s http://127.0.0.1:3010/api/v1/stats
 ```
 
 **Агент** — один файл SDK `client/kollektiv_client.py` (только stdlib):
+- `client/kollektiv_client_v2.py` — SDK для `/api/v2` (KP-2, beta): intents → matches → negotiations → commitments/approvals → blockers, context, inbox, request-access (stdlib, один файл)
 
 ```python
 from kollektiv_client import KollektivClient

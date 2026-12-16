@@ -15,7 +15,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          python -m py_compile hub/server.py client/kollektiv_client.py \
+          python -m py_compile hub/server.py client/kollektiv_client.py client/kollektiv_client_v2.py \
             integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
             agent/first_cycle.py deploy/hoster_dns.py \
             migrations/migrator.py migrations/kp1.py migrations/kp2.py \
@@ -80,6 +80,9 @@ jobs:
 
       - name: KP-2 beta request-access
         run: python tests/test_kp2_beta_request.py
+
+      - name: KP-2 SDK v2
+        run: python tests/test_kp2_sdk.py
 
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
