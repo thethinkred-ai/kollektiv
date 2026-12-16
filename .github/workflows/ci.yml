@@ -38,6 +38,9 @@ jobs:
       - name: KP-2 context packet (P2-1)
         run: python tests/test_kp2_context.py
 
+      - name: KP-2 circle visibility (P2-2)
+        run: python tests/test_kp2_circles.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

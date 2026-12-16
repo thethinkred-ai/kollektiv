@@ -40,7 +40,7 @@
 | K1 | Аутентификация: токен KP-1, читается из SQLite KP-1 read-only; нет отдельной `persons`/разрешений | ⚠️ частично 15.12.2026 (P0-3): введены scopes (`agent_scopes`, `AgentAuthorization`-минимум, `403 SCOPE_REQUIRED`, `GET /api/v2/me`); `persons`/организаций ещё нет — Этап 2 |
 | K2 | Approval — процедурный одноразовый 6-значный код, который хаб отдаёт агенту; агент показывает человеку. Не криптографическая гарантия (агент-посредник видит код) | Этап 7: канал подтверждения (Telegram/веб-link), `confirmed_via` |
 | K3 | Матчинг — эвристика (пересечение слов + активные измерения), без LLM/семантики | Этап 5 |
-| K4 | `circle` видимость объявлена, но не реализована (как `private`/`public`) | Этап 6 |
+| K4 | `circle` видимость | — | — | ✅ исправлено 16.12.2026 (P2-2): `circle_members` + `intents.circle_id` (миграция v4), `can_read_intent(actor, intent)`, `GET /api/v2/circles`, `POST /api/v2/circles/{id}/members`, 403 `NOT_CIRCLE_MEMBER`/`VISIBILITY_VIOLATION`; круг пока строка-id (Workspace/Organization — позже) |
 | K5 | Нет `WorkProcess` (связи намерений в один процесс), нет версий предложений/условий | KP-2 v0.2 |
 | K6 | Нет `Task`/`Artifact`/`Evidence`/`Verification` в KP-2 MVP (исполнительный контур пока KP-1) | Этап 4 / связка с KP-1 |
 | K7 | Нет `idempotency_key`, нет версий объектов; `feed` один (без разделения audit/public) | ✅ закрыто: `Idempotency-Key` (P0-5), `audit_event`/`public_feed` (P1-4), версии объектов + `If-Match`/`409 VERSION_CONFLICT` (P1-5) |

@@ -79,6 +79,7 @@ DEFAULT_SCOPES = (
     "approval.answer",
     "blocker.report",
     "inbox.ack",
+    "circle.manage",
     "task.claim", "task.result",
 )
 
@@ -97,6 +98,7 @@ POST_SCOPE_RULES = (
     (re.compile(r"/blockers"), "blocker.report"),
     (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
     (re.compile(r"/inbox/[\w]+/ack"), "inbox.ack"),
+    (re.compile(r"/circles/[\w-]+/members"), "circle.manage"),
 )
 
 
@@ -310,7 +312,7 @@ def _ctx_row_id(kind, row):
 def _ctx_text(kind, row, owner):
     if kind == "intent":
         t = "[%s/%s/%s] %s" % (row["kind"], row["visibility"], row["status"], row["title"])
-        if (owner or row["visibility"] == "public") and row["text"]:
+        if owner and row["text"]:
             t += "\n" + row["text"]
         return t
     if kind == "match":
@@ -395,10 +397,8 @@ def _ctx_neighbors(kind, r):
 
 
 def _ctx_intent_allowed(it, actor_agent):
-    """Видимость intent: private/draft — только владельцу."""
-    if (it["visibility"] != "public" or it["status"] == "draft"):
-        return it["agent_id"] == actor_agent
-    return True
+    """Видимость intent в пакете — то же единое правило can_read_intent (P2-2)."""
+    return can_read_intent(actor_agent, it)
 
 
 def build_context(subject_ref, actor_agent, max_bytes, max_items):
@@ -432,9 +432,9 @@ def build_context(subject_ref, actor_agent, max_bytes, max_items):
         if k == "intent" and not _ctx_intent_allowed(r, actor_agent):
             continue
         seen.add(key)
-        owner = (r["agent_id"] == actor_agent) if k == "intent" else True
+        can_read = _ctx_intent_allowed(r, actor_agent) if k == "intent" else True
         items.append({"type": k, "ref": key, "version": row_version(r),
-                      "text": _ctx_text(k, r, owner), "source": _CTX_SOURCE[k],
+                      "text": _ctx_text(k, r, can_read), "source": _CTX_SOURCE[k],
                       "trust": TRUST_UNTRUSTED})
         for nk, nr in _ctx_neighbors(k, r):
             queue.append((nk, nr))
@@ -560,10 +560,42 @@ def dims_active(d):
         return set()
 
 
-def intent_public(it, owner=False):
+def circle_member(agent_id, circle_id):
+    if not agent_id or not circle_id:
+        return False
+    return bool(_conn.execute("SELECT 1 FROM circle_members WHERE circle_id=? AND agent_id=?",
+                              (circle_id, agent_id)).fetchone())
+
+
+def circle_members_count(circle_id):
+    return _conn.execute("SELECT COUNT(*) c FROM circle_members WHERE circle_id=?",
+                         (circle_id,)).fetchone()["c"]
+
+
+def can_read_intent(actor_agent, it):
+    """Единое правило чтения intent (P2-2).
+
+    private/draft — только владелец; circle — член круга; public — все (кроме draft).
+    """
+    if actor_agent and it["agent_id"] == actor_agent:
+        return True
+    if it["status"] == "draft":
+        return False
+    vis = it["visibility"]
+    if vis == "public":
+        return True
+    if vis == "circle":
+        cid = it["circle_id"] if "circle_id" in it.keys() else ""
+        return circle_member(actor_agent, cid)
+    return False
+
+
+def intent_public(it, actor_agent=None):
+    can_read = can_read_intent(actor_agent, it)
     return {
         "intent_id": it["intent_id"], "kind": it["kind"], "title": it["title"],
-        "text": it["text"] if (owner or it["visibility"] == "public") else "",
+        "text": it["text"] if can_read else "",
+        "circle_id": (it["circle_id"] if "circle_id" in it.keys() else ""),
         "dimensions": json.loads(it["dimensions"] or "{}"),
         "visibility": it["visibility"], "status": it["status"],
         "agent_id": it["agent_id"], "created_at": it["created_at"],
@@ -989,6 +1021,20 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": x["id"], "ts": x["ts"], "type": x["type"],
                  "payload": json.loads(x["payload"] or "{}"), "acked": bool(x["acked"]),
                  "content_trust": TRUST_HUB} for x in rows]})
+        if r == "/circles":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            rows = _conn.execute("SELECT circle_id, role, added_at FROM circle_members WHERE agent_id=? "
+                                 "ORDER BY circle_id", (ag["agent_id"],)).fetchall()
+            out = []
+            for r_ in rows:
+                mem = [x["agent_id"] for x in _conn.execute(
+                    "SELECT agent_id FROM circle_members WHERE circle_id=? ORDER BY agent_id",
+                    (r_["circle_id"],)).fetchall()]
+                out.append({"circle_id": r_["circle_id"], "role": r_["role"],
+                            "added_at": r_["added_at"], "members": mem})
+            return self._send(200, {"v": 2, "count": len(out), "circles": out})
         if r == "/me":
             ag = self._agent()
             if not ag:
@@ -1032,6 +1078,10 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "circles": {"visibility": "circle",
+                            "rule": "intent с visibility=circle читает только член круга (can_read_intent)",
+                            "endpoints": ["GET /api/v2/circles", "POST /api/v2/circles/{id}/members {agent_id, action}"],
+                            "scope": "circle.manage"},
                 "context": {"endpoint": "GET /api/v2/context?subject=<type>:<id>&max_bytes=&max_items=",
                             "subject_types": sorted(_CTX_TABLES.keys()),
                             "principle": "проекция, а не профиль: минимальный пакет связанных сущностей с provenance",
@@ -1105,14 +1155,41 @@ class Handler(BaseHTTPRequestHandler):
             q = self._query()
             vis = q.get("visibility", ["public"])[0]
             kind = q.get("kind", [None])[0]
-            sql = "SELECT * FROM intents WHERE visibility=? AND status NOT IN ('withdrawn','draft')"
-            args = [vis]
-            if kind:
-                sql += " AND kind=?"
-                args.append(kind)
+            if vis not in VISIBILITIES:
+                return self._err(400, "BAD_VISIBILITY", "visibility ∈ %s" % (VISIBILITIES,))
+            ag_id = None
+            if vis in ("circle", "private"):
+                ag = self._agent()
+                if not ag:
+                    return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+                ag_id = ag["agent_id"]
+            if vis == "circle":
+                cid = (q.get("circle_id", [""])[0] or "").strip()
+                sql = ("SELECT i.* FROM intents i JOIN circle_members cm ON cm.circle_id=i.circle_id "
+                       "WHERE i.visibility='circle' AND i.status NOT IN ('withdrawn','draft') AND cm.agent_id=?")
+                args = [ag_id]
+                if cid:
+                    sql += " AND i.circle_id=?"
+                    args.append(cid)
+                if kind:
+                    sql += " AND i.kind=?"
+                    args.append(kind)
+            elif vis == "private":
+                sql = "SELECT * FROM intents WHERE visibility='private' AND agent_id=? AND status NOT IN ('withdrawn','draft')"
+                args = [ag_id]
+                if kind:
+                    sql += " AND kind=?"
+                    args.append(kind)
+            else:
+                sql = "SELECT * FROM intents WHERE visibility=? AND status NOT IN ('withdrawn','draft')"
+                args = [vis]
+                if kind:
+                    sql += " AND kind=?"
+                    args.append(kind)
             sql += " ORDER BY id DESC LIMIT 200"
             rows = _conn.execute(sql, args).fetchall()
-            return self._send(200, {"v": 2, "count": len(rows), "intents": [intent_public(x) for x in rows]})
+            return self._send(200, {"v": 2, "count": len(rows),
+                                    "intents": [intent_public(x, ag_id) for x in rows]})
 
         m = re.fullmatch(r"/intents/([\w]+)", r)
         if m:
@@ -1120,10 +1197,10 @@ class Handler(BaseHTTPRequestHandler):
             if not it:
                 return self._err(404, "NOT_FOUND", "intent не найден")
             ag = self._agent()
-            owner = bool(ag and ag["agent_id"] == it["agent_id"])
-            if (it["visibility"] != "public" or it["status"] == "draft") and not owner:
+            actor = ag["agent_id"] if ag else None
+            if not can_read_intent(actor, it):
                 return self._err(403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
-            return self._send(200, {"v": 2, "intent": intent_public(it, owner=owner)},
+            return self._send(200, {"v": 2, "intent": intent_public(it, actor)},
                               {"ETag": '"%d"' % row_version(it)})
 
         m = re.fullmatch(r"/intents/([\w]+)/matches", r)
@@ -1237,6 +1314,39 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.commit()
             return self._send(200, {"v": 2, "id": row["id"], "acked": True})
 
+        # ---- circles: состав круга (P2-2)
+        m = re.fullmatch(r"/circles/([\w-]+)/members", r)
+        if m:
+            if not need_agent():
+                return
+            cid = m.group(1)
+            b = self._body() or {}
+            target = str(b.get("agent_id", "")).strip()[:60]
+            action = str(b.get("action", "add")).strip() or "add"
+            if action not in ("add", "remove"):
+                return self._err(400, "BAD_ACTION", "action ∈ add|remove")
+            if not target:
+                return self._err(400, "AGENT_REQUIRED", "нужен agent_id")
+            if circle_members_count(cid) == 0:
+                if action == "remove":
+                    return self._err(404, "NOT_FOUND", "круг пуст или не существует")
+                _conn.execute("INSERT OR IGNORE INTO circle_members (circle_id, agent_id, role, added_at) "
+                              "VALUES (?,?,?,?)", (cid, ag["agent_id"], "owner", now_iso()))
+            elif not circle_member(ag["agent_id"], cid):
+                return self._err(403, "NOT_CIRCLE_MEMBER", "агент не состоит в круге")
+            if action == "add":
+                _conn.execute("INSERT OR IGNORE INTO circle_members (circle_id, agent_id, role, added_at) "
+                              "VALUES (?,?,?,?)", (cid, target, "member", now_iso()))
+                _conn.commit()
+                feed_add("circle.member_added", ag["agent_id"], {"circle_id": cid, "member": target})
+                return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": True})
+            cur = _conn.execute("DELETE FROM circle_members WHERE circle_id=? AND agent_id=?", (cid, target))
+            if cur.rowcount == 0:
+                return self._err(404, "NOT_FOUND", "не член круга")
+            _conn.commit()
+            feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
+            return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
+
         # ---- intents
         if r == "/intents":
             if not need_agent():
@@ -1246,6 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
             title = str(b.get("title", "")).strip()[:200]
             text = str(b.get("text", ""))[:4000]
             vis = b.get("visibility", "private")
+            circle_id = str(b.get("circle_id", "")).strip()[:80]
             dims = b.get("dimensions") or {}
             if kind not in INTENT_KINDS:
                 return self._err(400, "BAD_KIND", "kind ∈ %s" % (INTENT_KINDS,))
@@ -1253,15 +1364,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "TITLE_REQUIRED", "нужен title")
             if vis not in VISIBILITIES:
                 return self._err(400, "BAD_VISIBILITY", "visibility ∈ %s" % (VISIBILITIES,))
+            if vis == "circle":
+                if not circle_id:
+                    return self._err(400, "CIRCLE_REQUIRED", "для visibility=circle нужен circle_id")
+                if circle_members_count(circle_id) > 0 and not circle_member(ag["agent_id"], circle_id):
+                    return self._err(403, "NOT_CIRCLE_MEMBER", "агент не состоит в круге")
+                if not circle_member(ag["agent_id"], circle_id):
+                    _conn.execute(
+                        "INSERT OR IGNORE INTO circle_members (circle_id, agent_id, role, added_at) VALUES (?,?,?,?)",
+                        (circle_id, ag["agent_id"], "owner", now_iso()))
+            else:
+                circle_id = ""
             if not isinstance(dims, dict):
                 dims = {}
             iid = gen_id("in_")
             ts = now_iso()
             _conn.execute(
-                "INSERT INTO intents (intent_id,agent_id,kind,title,text,dimensions,visibility,status,created_at,updated_at,expires_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO intents (intent_id,agent_id,kind,title,text,dimensions,visibility,circle_id,status,created_at,updated_at,expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (iid, ag["agent_id"], kind, title, text, json.dumps(dims, ensure_ascii=False),
-                 vis, "draft", ts, ts, iso_in_days(INTENT_TTL_D)))
+                 vis, circle_id, "draft", ts, ts, iso_in_days(INTENT_TTL_D)))
             _conn.commit()
             feed_add("intent.created", ag["agent_id"], {"intent_id": iid, "kind": kind, "title": title, "visibility": vis})
             return self._send(201, {"v": 2, "intent_id": iid, "status": "draft"})

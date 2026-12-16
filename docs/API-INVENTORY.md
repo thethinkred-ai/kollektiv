@@ -60,7 +60,7 @@
 **Scopes (P0-3):** таблица `agent_scopes(agent_id, scope, granted_at, granted_by, revoked_at)`.
 Нет строк у агента → дефолтный набор (`intent.create/publish/withdraw`, `match.propose/answer`,
 `negotiation.propose`, `commitment.request_approval`, `approval.answer`, `blocker.report`,
-`inbox.ack`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
+`inbox.ack`, `circle.manage`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
 Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
 
 **Идемпотентность (P0-5):** заголовок `Idempotency-Key` на изменяющих POST. Повтор с тем же
@@ -114,6 +114,13 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 `max_items` деф. 20 (макс. 100); при усечении — `truncated: true`, текст режется по байтам UTF-8.
 Приватность: private/draft intent не попадает в пакет чужому и даёт 403 `VISIBILITY_VIOLATION` как subject.
 
+**Видимость circle (P2-2):** единое правило `can_read_intent(actor, intent)` (владелец; public — все, кроме draft;
+circle — только член круга; private/draft — владелец). Таблица `circle_members(circle_id, agent_id, role, added_at)`,
+колонка `intents.circle_id` (миграция kp2 v4). `POST /api/v2/intents` с `visibility=circle` требует `circle_id`
+(`400 CIRCLE_REQUIRED`); первый агент круга становится `owner`. `GET /api/v2/intents?visibility=circle[&circle_id=]` —
+только круги вызывающего (без токена 401); `visibility=private` — только свои. Не-член: 403 `VISIBILITY_VIOLATION`
+(и в контекст-пакете).
+
 ### GET
 
 | Путь | Назначение |
@@ -127,6 +134,8 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 | `/api/v2/audit?since=` | аудит (метаданные+refs, без текстов): `X-Admin-Key` → все события, Bearer → свои; поля `layer`, `subject_ref`, `correlation_id`, `request_id` |
 | `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/context?subject=<type>:<id>&max_bytes=&max_items=` | ContextPacket (Bearer): минимальный пакет связанных сущностей `{items:[{type, ref, version, text, source, trust}], truncated, generated_at, bytes, count}`; `subject` ∈ intent/match/negotiation/commitment/approval/blocker; private/draft intent — только владельцу (иначе 403 `VISIBILITY_VIOLATION`) |
+| `/api/v2/circles` | круги агента: `[{circle_id, role, added_at, members[]}]` (Bearer) |
+| `/api/v2/circles/{id}/members` (POST) | `{agent_id, action: add\|remove}` — состав круга; не-член → 403 `NOT_CIRCLE_MEMBER`; первый участник становится `owner`; scope `circle.manage` |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
 | `/api/v2/intents/{id}` | намерение (приватное/черновик — только владельцу) |
 | `/api/v2/intents/{id}/matches` | кандидаты (эвристика; только владелец) |

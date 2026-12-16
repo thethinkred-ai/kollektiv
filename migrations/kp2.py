@@ -17,7 +17,15 @@ CREATE TABLE IF NOT EXISTS intents (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     expires_at TEXT,
+    circle_id TEXT DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS circle_members (
+    circle_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT DEFAULT 'member',
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (circle_id, agent_id)
 );
 CREATE TABLE IF NOT EXISTS matches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -236,8 +244,20 @@ def _migrate_feed(conn):
                      (cur.lastrowid, ts_, type_, actor_ or "system",
                       json.dumps(_public_refs(d), ensure_ascii=False)))
 
+def _add_circles(conn):
+    """v4: видимость circle (P2-2) — колонка intents.circle_id и таблица circle_members."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(intents)").fetchall()]
+    if cols and "circle_id" not in cols:
+        conn.execute("ALTER TABLE intents ADD COLUMN circle_id TEXT DEFAULT ''")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS circle_members ("
+        "circle_id TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT DEFAULT 'member', "
+        "added_at TEXT NOT NULL, PRIMARY KEY (circle_id, agent_id))")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
     (3, "audit_public_feed", _migrate_feed),
+    (4, "circles", _add_circles),
 ]
