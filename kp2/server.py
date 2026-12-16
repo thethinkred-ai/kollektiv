@@ -102,6 +102,7 @@ POST_SCOPE_RULES = (
     (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
     (re.compile(r"/inbox/[\w]+/ack"), "inbox.ack"),
     (re.compile(r"/circles/[\w-]+/members"), "circle.manage"),
+    (re.compile(r"/circles/[\w-]+/profile"), "circle.manage"),
     (re.compile(r"/verifications"), "verification.submit"),
     (re.compile(r"/commitments/[\w]+/verify"), "verification.submit"),
     (re.compile(r"/intents/[\w]+/forget"), "intent.forget"),
@@ -1239,6 +1240,25 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": x["id"], "ts": x["ts"], "type": x["type"],
                  "payload": json.loads(x["payload"] or "{}"), "acked": bool(x["acked"]),
                  "content_trust": TRUST_HUB} for x in rows]})
+        m = re.fullmatch(r"/circles/([\w-]+)/profile", r)
+        if m:
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            row = _conn.execute("SELECT * FROM circle_profiles WHERE circle_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._send(200, {"v": 2, "circle_id": m.group(1), "coordination_model": None,
+                                        "declared": False,
+                                        "note": "топология не объявлена; Kollektiv не навязывает модель координации"})
+            try:
+                cm = json.loads(row["coordination_model"] or '""')
+            except Exception:
+                cm = row["coordination_model"]
+            return self._send(200, {"v": 2, "circle_id": row["circle_id"], "coordination_model": cm,
+                                    "declared": True, "updated_at": row["updated_at"],
+                                    "updated_by": row["updated_by"],
+                                    "note": "декларация круга; Kollektiv не проверяет топологию и не меняет права"})
+
         if r == "/circles":
             ag = self._agent()
             if not ag:
@@ -1312,6 +1332,9 @@ class Handler(BaseHTTPRequestHandler):
                 "state_axes": {"fields": list(STATE_AXIS_FIELDS),
                                "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
                                "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
+                "topology": {"field": "coordination_model",
+                             "endpoints": ["GET /api/v2/circles/{id}/profile", "POST /api/v2/circles/{id}/profile"],
+                             "rule": "декларация круга (свободный текст или объект); Kollektiv не проверяет топологию и не навязывает модель координации; на права не влияет"},
                 "circles": {"visibility": "circle",
                             "rule": "intent с visibility=circle читает только член круга (can_read_intent)",
                             "endpoints": ["GET /api/v2/circles", "POST /api/v2/circles/{id}/members {agent_id, action}"],
@@ -1650,6 +1673,36 @@ class Handler(BaseHTTPRequestHandler):
             _conn.commit()
             feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
             return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
+
+        # ---- профиль круга: объявленная топология (P3-1)
+        m = re.fullmatch(r"/circles/([\w-]+)/profile", r)
+        if m:
+            if not need_agent():
+                return
+            cid = m.group(1)
+            b = self._body() or {}
+            if "coordination_model" not in b:
+                return self._err(400, "MODEL_REQUIRED", "нужен coordination_model (строка или объект)")
+            cm = b["coordination_model"]
+            if not isinstance(cm, (str, dict, list)):
+                return self._err(400, "BAD_MODEL", "coordination_model — строка или объект")
+            if isinstance(cm, str) and len(cm) > 500:
+                cm = cm[:500]
+            if circle_members_count(cid) == 0:
+                _conn.execute("INSERT OR IGNORE INTO circle_members (circle_id, agent_id, role, added_at) "
+                              "VALUES (?,?,?,?)", (cid, ag["agent_id"], "owner", now_iso()))
+            elif not circle_member(ag["agent_id"], cid):
+                return self._err(403, "NOT_CIRCLE_MEMBER", "агент не состоит в круге")
+            ts = now_iso()
+            _conn.execute(
+                "INSERT INTO circle_profiles (circle_id, coordination_model, updated_at, updated_by) VALUES (?,?,?,?) "
+                "ON CONFLICT(circle_id) DO UPDATE SET coordination_model=excluded.coordination_model, "
+                "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                (cid, json.dumps(cm, ensure_ascii=False), ts, ag["agent_id"]))
+            _conn.commit()
+            feed_add("circle.profile_updated", ag["agent_id"], {"circle_id": cid, "kind": "coordination_model"})
+            return self._send(200, {"v": 2, "circle_id": cid, "coordination_model": cm,
+                                    "updated_at": ts, "declared": True})
 
         # ---- forget (P2-7): скрыть проекцию, контент вычищается, факт в аудите остаётся
         m = re.fullmatch(r"/intents/([\w]+)/forget", r)

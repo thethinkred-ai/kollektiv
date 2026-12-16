@@ -153,6 +153,7 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/match-candidates?intent=<id>` | объяснимые кандидаты (Bearer): `{candidates:[{ref, title, kind, author, facets:{matches, mismatches, open_questions}}], scoring:"none", note}` — фасеты `kind` (need_offer/peer/open), `dimension` (общие / не пересекаются / не заданы), `topic` (общие темы / нет общих слов); без числовой оценки, порядок по ref |
 | `/api/v2/verifications?subject=<type>:<id>` | список проверок (`verification_id, subject, verdict, verified_by, evidence, note, ts`) |
 | `/api/v2/evaluations?subject=<type>:<id>` | список оценок (`evaluation_id, subject, kind, criteria_ref, verdict, evidence_refs[], evaluator, note, ts`) |
+| `/api/v2/circles/{id}/profile` | профиль круга (`coordination_model`): GET — любой агент с токеном (`declared:true/false`); POST — член круга (scope `circle.manage`): `{coordination_model: строка \| объект}`; `400 MODEL_REQUIRED`/`BAD_MODEL`, `403 NOT_CIRCLE_MEMBER` |
 | `/api/v2/circles` | круги агента: `[{circle_id, role, added_at, members[]}]` (Bearer) |
 | `/api/v2/circles/{id}/members` (POST) | `{agent_id, action: add\|remove}` — состав круга; не-член → 403 `NOT_CIRCLE_MEMBER`; первый участник становится `owner`; scope `circle.manage` |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
@@ -204,3 +205,9 @@ circle — только член круга; private/draft — владелец)
 (как в `GET /intents/{id}/matches`) возвращает объяснение по фасетам: `matches` (ok=true), `mismatches`
 (ok=false), `open_questions` (нужно уточнить). Кандидаты — только `public` + `published|matched`;
 приватные исключены; сортировка по `ref`, `scoring: "none"`; рейтинги запрещены. `/api/v2/protocol.matching`.
+
+**Объявленная топология (P3-1, адаптация к кругу):** таблица `circle_profiles(circle_id, coordination_model, updated_at, updated_by)`
+(миграция kp2 v7). Круг описывает свою модель координации (свободный текст или объект) через
+`POST /api/v2/circles/{id}/profile`; первый автор становится `owner`. Декларация **не влияет на права**:
+Kollektiv не проверяет и не навязывает топологию (правила видимости/членства прежние); событие
+`circle.profile_updated` в ленте (без содержимого модели), `/api/v2/protocol.topology`.

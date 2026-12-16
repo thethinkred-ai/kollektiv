@@ -201,6 +201,12 @@ CREATE TABLE IF NOT EXISTS evaluations (
     note TEXT DEFAULT '',
     ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS circle_profiles (
+    circle_id TEXT PRIMARY KEY,
+    coordination_model TEXT DEFAULT '""',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS public_feed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL,
@@ -308,6 +314,14 @@ def _add_verify_eval(conn):
         conn.execute(sql)
 
 
+def _add_circle_profiles(conn):
+    """v7: профиль круга / объявленная топология (P3-1)."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS circle_profiles ("
+        "circle_id TEXT PRIMARY KEY, coordination_model TEXT DEFAULT '\"\"', "
+        "updated_at TEXT NOT NULL, updated_by TEXT DEFAULT '')")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -315,4 +329,5 @@ MIGRATIONS = [
     (4, "circles", _add_circles),
     (5, "state_axes", _add_state_axes),
     (6, "verification_evaluation", _add_verify_eval),
+    (7, "circle_profiles", _add_circle_profiles),
 ]
