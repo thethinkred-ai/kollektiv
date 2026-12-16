@@ -29,6 +29,12 @@ jobs:
       - name: KP-1 hardening (P1-8)
         run: python tests/test_kp1_hardening.py
 
+      - name: KP-2 rate limit (P1-9)
+        run: python tests/test_kp2_ratelimit.py
+
+      - name: Protocol fields (P1-10)
+        run: python tests/test_protocol_fields.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 

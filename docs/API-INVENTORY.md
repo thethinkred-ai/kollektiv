@@ -100,6 +100,14 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 с `current_version`, объект не меняется; при успехе `version+1` в ответе. Без версии — как раньше.
 В `/api/v2/protocol` — раздел `versioning`.
 
+**Rate-limit KP-2 (P1-9):** in-memory окно (`KOLLEKTIV_KP2_RATE_WINDOW`, деф. 60 с):
+`KOLLEKTIV_KP2_RATE_IP` = 120/мин на IP, `KOLLEKTIV_KP2_RATE_AGENT` = 60/мин на агента; при превышении —
+`429 {"code":"RATE_LIMITED","retry_after":N}` + заголовок `Retry-After`. В `/api/v2/protocol` — раздел `rate_limit`.
+
+**Границы и версии протокола (P1-10):** в `/api/v1/protocol` и `/api/v2/protocol` — `boundaries`
+(слои `A` — персональный агент вне Kollektiv, `B` — Kollektiv/координация, `C` — коллективное содержание),
+`version`, `deprecated_at`, `min_agent_version`; в KP-2 также `trust_labels`, `scopes`, `content_rule`.
+
 ### GET
 
 | Путь | Назначение |
