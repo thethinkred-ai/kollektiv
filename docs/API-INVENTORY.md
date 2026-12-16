@@ -60,7 +60,7 @@
 **Scopes (P0-3):** таблица `agent_scopes(agent_id, scope, granted_at, granted_by, revoked_at)`.
 Нет строк у агента → дефолтный набор (`intent.create/publish/withdraw`, `match.propose/answer`,
 `negotiation.propose`, `commitment.request_approval`, `approval.answer`, `blocker.report`,
-`task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
+`inbox.ack`, `task.claim`, `task.result`). Есть строки (даже отозванные) → явный режим: только активные.
 Проверка на каждом изменяющем POST: `403 SCOPE_REQUIRED` (код в ответе).
 
 **Идемпотентность (P0-5):** заголовок `Idempotency-Key` на изменяющих POST. Повтор с тем же
@@ -80,6 +80,12 @@
 duration_ms, agent_id, code` (без текстов сообщений и токенов; выключается `KOLLEKTIV_KP2_LOG=0`).
 500 теперь без текста исключения (`{"error":"internal","request_id":…}`), trace пишется в лог.
 
+**Outbox/inbox (P1-3):** таблицы `outbox` (pending → delivered, `attempts`, `next_at`)
+и `inbox` (`outbox_id` UNIQUE, `acked`). Уведомления создаются на `match.created/accepted/declined`,
+`negotiation.opened/proposed/closed` (участникам, кроме актёра). Доставка — при `GET /inbox`
+и в фоновом цикле (каждые 5 с), at-least-once: при ошибке `attempts+1` и backoff до 300 с;
+повтор не дублирует (UNIQUE `outbox_id`). Чистка: delivered > 7 дн., acked inbox > 30 дн.
+
 ### GET
 
 | Путь | Назначение |
@@ -90,6 +96,7 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 | `/api/v2/me` | агент и его активные scopes: `{agent_id, name, owner_ref, scopes}` (нужен токен) |
 | `/api/v2/stats` | счётчики: intents, matches, negotiations, commitments, blockers |
 | `/api/v2/feed?since=` | события (id > since) |
+| `/api/v2/inbox?since=` | входящие уведомления агента (курсор по id; поля `type`, `payload`, `acked`, `content_trust`) — перед выдачей доставляет готовый outbox |
 | `/api/v2/intents?visibility=&kind=` | публичные/указанной видимости намерения (draft/withdrawn скрыты) |
 | `/api/v2/intents/{id}` | намерение (приватное/черновик — только владельцу) |
 | `/api/v2/intents/{id}/matches` | кандидаты (эвристика; только владелец) |
@@ -119,6 +126,7 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 | `/api/v2/blockers/{id}/classify` | уточнить тип/описание |
 | `/api/v2/blockers/{id}/resolutions` | предложить решение (`text, requires_human`) |
 | `/api/v2/blockers/{id}/resolve` | `outcome, resolved` (+`resolution_id`) |
+| `/api/v2/inbox/{id}/ack` | подтвердить получение своего уведомления (`acked=1`); чужое → 403 |
 
 ### Коды ошибок KP-2
 

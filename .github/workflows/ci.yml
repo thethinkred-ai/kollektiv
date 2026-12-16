@@ -37,6 +37,9 @@ jobs:
       - name: KP-2 healthz/metrics (P1-2)
         run: python tests/test_kp2_metrics.py
 
+      - name: KP-2 outbox/inbox (P1-3)
+        run: python tests/test_kp2_outbox.py
+
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 

@@ -63,6 +63,7 @@ DEFAULT_SCOPES = (
     "commitment.request_approval",
     "approval.answer",
     "blocker.report",
+    "inbox.ack",
     "task.claim", "task.result",
 )
 
@@ -80,6 +81,7 @@ POST_SCOPE_RULES = (
     (re.compile(r"/approvals/[\w]+/answer"), "approval.answer"),
     (re.compile(r"/blockers"), "blocker.report"),
     (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
+    (re.compile(r"/inbox/[\w]+/ack"), "inbox.ack"),
 )
 
 
@@ -128,6 +130,10 @@ def iso_in_hours(h):
 
 def iso_in_days(d):
     return iso_in_hours(d * 24)
+
+
+def iso_after(seconds):
+    return datetime.fromtimestamp(now_ts() + seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # --------------------------------------------------------------------- logging (P1-1)
@@ -299,6 +305,30 @@ CREATE TABLE IF NOT EXISTS agent_scopes (
     expires_at TEXT NOT NULL,
     PRIMARY KEY (agent_id, key)
 );
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_agent TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    ref TEXT DEFAULT '',
+    attempts INTEGER DEFAULT 0,
+    next_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    outbox_id INTEGER UNIQUE,
+    to_agent TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    acked INTEGER DEFAULT 0,
+    acked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_to ON inbox(to_agent, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_at);
 """
 _conn.executescript(SCHEMA)
 _conn.commit()
@@ -316,6 +346,62 @@ def feed_add(type_, actor, data):
     _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
                   (now_iso(), type_, actor, json.dumps(d, ensure_ascii=False)))
     _conn.commit()
+
+
+# --------------------------------------------------------------------- outbox / inbox (P1-3)
+def outbox_add(to_agent, type_, payload, ref=""):
+    _conn.execute(
+        "INSERT INTO outbox (to_agent, type, payload, ref, attempts, next_at, status, created_at) "
+        "VALUES (?,?,?,?,0,?,'pending',?)",
+        (to_agent, type_, json.dumps(payload, ensure_ascii=False), ref or "", now_iso(), now_iso()))
+
+
+def outbox_notify(recipients, type_, payload, ref=""):
+    """Поставить уведомление в outbox получателям (без None и дублей)."""
+    seen = set()
+    for r in recipients:
+        if r and r not in seen:
+            seen.add(r)
+            outbox_add(r, type_, payload, ref)
+    if seen:
+        _conn.commit()
+
+
+def deliver_outbox():
+    """Перенести готовые outbox-строки в inbox (at-least-once). Ошибка -> attempts+1, отложить."""
+    with _lock:
+        now = now_iso()
+        rows = _conn.execute(
+            "SELECT * FROM outbox WHERE status='pending' AND next_at <= ? ORDER BY id LIMIT 200",
+            (now,)).fetchall()
+        for r in rows:
+            try:
+                _conn.execute(
+                    "INSERT INTO inbox (outbox_id, to_agent, ts, type, payload) VALUES (?,?,?,?,?)",
+                    (r["id"], r["to_agent"], now, r["type"], r["payload"]))
+                _conn.execute("UPDATE outbox SET status='delivered', delivered_at=? WHERE id=?",
+                              (now, r["id"]))
+                _conn.commit()
+            except Exception as e:
+                _conn.rollback()
+                att = int(r["attempts"] or 0) + 1
+                delay = min(300, 5 * att)
+                _conn.execute("UPDATE outbox SET attempts=?, next_at=? WHERE id=?",
+                              (att, iso_after(delay), r["id"]))
+                _conn.commit()
+                log_json(level="error", event="outbox.delivery_failed", outbox_id=r["id"],
+                         attempts=att, error=str(e)[:200])
+
+
+def cleanup_outbox():
+    """Удалить доставленные outbox-строки старше 7 дней; прочитанные inbox — старше 30 дней."""
+    with _lock:
+        c1 = _conn.execute("DELETE FROM outbox WHERE status='delivered' AND delivered_at <= ?",
+                           (iso_after(-7 * 86400),))
+        c2 = _conn.execute("DELETE FROM inbox WHERE acked=1 AND acked_at <= ?",
+                           (iso_after(-30 * 86400),))
+        if c1.rowcount or c2.rowcount:
+            _conn.commit()
 
 
 # --------------------------------------------------------------------- auth (KP-1 DB, read-only)
@@ -466,6 +552,8 @@ def background():
             expire_approvals()
             expire_intents()
             cleanup_idempotency()
+            deliver_outbox()
+            cleanup_outbox()
         except Exception as e:
             print("[kp2 background]", e, flush=True)
         time.sleep(5)
@@ -695,6 +783,21 @@ class Handler(BaseHTTPRequestHandler):
                                         approvals={"pending": pend,
                                                    "avg_wait_ms": round(avgw, 1) if avgw is not None else None},
                                         counts=counts))
+        if r == "/inbox":
+            ag = self._agent()
+            if not ag:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            deliver_outbox()
+            q = self._query()
+            since = q.get("since", ["0"])[0]
+            since_i = int(since) if since.isdigit() else 0
+            rows = _conn.execute(
+                "SELECT * FROM inbox WHERE to_agent=? AND id > ? ORDER BY id LIMIT 200",
+                (ag["agent_id"], since_i)).fetchall()
+            return self._send(200, {"v": 2, "count": len(rows), "messages": [
+                {"id": x["id"], "ts": x["ts"], "type": x["type"],
+                 "payload": json.loads(x["payload"] or "{}"), "acked": bool(x["acked"]),
+                 "content_trust": TRUST_HUB} for x in rows]})
         if r == "/me":
             ag = self._agent()
             if not ag:
@@ -730,6 +833,8 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "inbox": {"delivery": "poll", "cursor": "?since=", "ack": "POST /api/v2/inbox/{id}/ack",
+                          "semantics": "at-least-once; outbox -> inbox; ack confirms", "retention_d": 30},
                 "defaults": {"approval_ttl_h": APPROVAL_TTL_H, "intent_ttl_d": INTENT_TTL_D,
                              "idempotency_ttl_h": IDEM_TTL_H},
             })
@@ -867,6 +972,21 @@ class Handler(BaseHTTPRequestHandler):
             if _required and not agent_has_scope(ag["agent_id"], _required):
                 return self._err(403, "SCOPE_REQUIRED", "нужен scope: %s" % _required)
 
+        # ---- inbox ack
+        m = re.fullmatch(r"/inbox/(\d+)/ack", r)
+        if m:
+            if not need_agent():
+                return
+            row = _conn.execute("SELECT * FROM inbox WHERE id=?", (int(m.group(1)),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "сообщение не найдено")
+            if row["to_agent"] != ag["agent_id"]:
+                return self._err(403, "NOT_OWNER", "чужое сообщение")
+            if not row["acked"]:
+                _conn.execute("UPDATE inbox SET acked=1, acked_at=? WHERE id=?", (now_iso(), row["id"]))
+                _conn.commit()
+            return self._send(200, {"v": 2, "id": row["id"], "acked": True})
+
         # ---- intents
         if r == "/intents":
             if not need_agent():
@@ -958,6 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.execute("INSERT OR IGNORE INTO match_intents (match_id,intent_id) VALUES (?,?)", (mid, x["intent_id"]))
             _conn.commit()
             feed_add("match.created", ag["agent_id"], {"match_id": mid, "intents": ids, "kind": kind, "score": score})
+            outbox_notify([x["agent_id"] for x in rows if x["agent_id"] != ag["agent_id"]],
+                          "match.created", {"match_id": mid, "intents": ids, "kind": kind}, ref=mid)
             return self._send(201, {"v": 2, "match_id": mid, "status": "proposed"})
 
         m = re.fullmatch(r"/matches/([\w]+)/(accept|decline)", r)
@@ -988,8 +1110,10 @@ class Handler(BaseHTTPRequestHandler):
             _conn.execute("UPDATE matches SET accepted_by=?, declined_by=?, status=? WHERE match_id=?",
                           (json.dumps(sorted(accepted)), json.dumps(sorted(declined)), status, mid))
             _conn.commit()
-            feed_add("match.%s" % ("accepted" if action == "accept" else "declined"),
-                     ag["agent_id"], {"match_id": mid})
+            ev = "match.%s" % ("accepted" if action == "accept" else "declined")
+            feed_add(ev, ag["agent_id"], {"match_id": mid})
+            outbox_notify([a for a in agents if a != ag["agent_id"]], ev,
+                          {"match_id": mid, "status": status}, ref=mid)
             return self._send(200, {"v": 2, "match_id": mid, "status": status})
 
         # ---- negotiations
@@ -1016,6 +1140,8 @@ class Handler(BaseHTTPRequestHandler):
                 (nid, mid, json.dumps(parts), json.dumps(draft, ensure_ascii=False), "open", ag["agent_id"], now_iso()))
             _conn.commit()
             feed_add("negotiation.opened", ag["agent_id"], {"negotiation_id": nid, "match_id": mid})
+            outbox_notify([p_ for p_ in parts if p_ != ag["agent_id"]], "negotiation.opened",
+                          {"negotiation_id": nid, "match_id": mid}, ref=nid)
             return self._send(201, {"v": 2, "negotiation_id": nid, "status": "open"})
 
         m = re.fullmatch(r"/negotiations/([\w]+)/propose", r)
@@ -1038,6 +1164,9 @@ class Handler(BaseHTTPRequestHandler):
                           (json.dumps(draft, ensure_ascii=False), row["negotiation_id"]))
             _conn.commit()
             feed_add("negotiation.proposed", ag["agent_id"], {"negotiation_id": row["negotiation_id"]})
+            outbox_notify([p_ for p_ in json.loads(row["participants"] or "[]") if p_ != ag["agent_id"]],
+                          "negotiation.proposed", {"negotiation_id": row["negotiation_id"]},
+                          ref=row["negotiation_id"])
             return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "proposals": len(draft["proposals"])})
 
         m = re.fullmatch(r"/negotiations/([\w]+)/close", r)
@@ -1055,6 +1184,9 @@ class Handler(BaseHTTPRequestHandler):
                           (status, now_iso(), row["negotiation_id"]))
             _conn.commit()
             feed_add("negotiation.closed", ag["agent_id"], {"negotiation_id": row["negotiation_id"], "status": status})
+            outbox_notify([p_ for p_ in json.loads(row["participants"] or "[]") if p_ != ag["agent_id"]],
+                          "negotiation.closed", {"negotiation_id": row["negotiation_id"], "status": status},
+                          ref=row["negotiation_id"])
             return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "status": status})
 
         # ---- commitments
