@@ -188,6 +188,7 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/blockers/{id}/resolutions` | предложить решение (`text, requires_human`) |
 | `/api/v2/blockers/{id}/resolve` | `outcome, resolved` (+`resolution_id`) |
 | `/api/v2/inbox/{id}/ack` | подтвердить получение своего уведомления (`acked=1`); чужое → 403 |
+| `/api/v2/blockers/{id}/endorse` | согласие участника с резолюцией: `{resolution_id}` → `200 {endorsed:true}`; повторно `already:true`; `400 RESOLUTION_REQUIRED`, `404`, `409 BAD_STATE` (не proposed); scope `blocker.report` |
 | `/api/v2/processes` (POST) | создать процесс `{title, goal}` → 201 `process_id`; автор = `owner`; scope `process.manage` |
 | `/api/v2/processes/{id}/participants` | `{agent_id, action: add\|remove}` — состав (только участник); повторный add идемпотентен (`already:true`) |
 | `/api/v2/processes/{id}/close` | закрыть процесс (участник); повторно → `409 BAD_STATE` |
@@ -226,3 +227,11 @@ Kollektiv не проверяет и не навязывает топологи�
 (`proposed`, `owner_agent_id=to_agent`, scope/срок/текст те же, `basis` «передано от …»), старое помечается
 `transferred` (история не переписывается, `version+1`); `to_agent` и инициатор должны быть участниками
 процесса, если указан `process_id`; событие `commitment.transferred` + inbox получателя.
+
+**Эскалация конфликтов (P3-4):** блокер типа `conflict_of_interest` создаётся сразу со статусом `escalated`
+(history: `escalated`, лента: `blocker.escalated` + `blocker.detected`); его резолюции принудительно
+получают `requires_human=1`; `POST /api/v2/blockers/{id}/resolve {resolved:true}` требует `resolution_id`
+(`400 RESOLUTION_REQUIRED`) и согласия **другого** агента — `POST /api/v2/blockers/{id}/endorse {resolution_id}`
+(иначе `409 CONSENT_REQUIRED`); событие `blocker.resolution_endorsed`; после согласия resolve → `resolved`,
+резолюция `applied`, history фиксирует `resolution.endorsed` и `resolved`; обычные блокеры (не конфликт)
+закрываются как раньше. `/api/v2/protocol.conflict_escalation`.

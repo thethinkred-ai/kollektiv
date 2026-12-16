@@ -100,7 +100,7 @@ POST_SCOPE_RULES = (
     (re.compile(r"/commitments/[\w]+/(request-approval|activate)"), "commitment.request_approval"),
     (re.compile(r"/approvals/[\w]+/answer"), "approval.answer"),
     (re.compile(r"/blockers"), "blocker.report"),
-    (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve)"), "blocker.report"),
+    (re.compile(r"/blockers/[\w]+/(classify|resolutions|resolve|endorse)"), "blocker.report"),
     (re.compile(r"/inbox/[\w]+/ack"), "inbox.ack"),
     (re.compile(r"/circles/[\w-]+/members"), "circle.manage"),
     (re.compile(r"/circles/[\w-]+/profile"), "circle.manage"),
@@ -846,12 +846,15 @@ def match_public(m):
     }
 
 
-def blocker_touch(bid, event, detail=""):
+def blocker_touch(bid, event, detail="", agent=None):
     b = _conn.execute("SELECT history FROM blockers WHERE blocker_id=?", (bid,)).fetchone()
     if not b:
         return
     hist = json.loads(b["history"] or "[]")
-    hist.append({"ts": now_iso(), "event": event, "detail": detail})
+    rec = {"ts": now_iso(), "event": event, "detail": detail}
+    if agent:
+        rec["agent_id"] = agent
+    hist.append(rec)
     _conn.execute("UPDATE blockers SET history=?, updated_at=? WHERE blocker_id=?",
                   (json.dumps(hist, ensure_ascii=False), now_iso(), bid))
 
@@ -1344,6 +1347,11 @@ class Handler(BaseHTTPRequestHandler):
                 "state_axes": {"fields": list(STATE_AXIS_FIELDS),
                                "storage": "meta JSON column on intents/negotiations/commitments (migration kp2 v5)",
                                "rule": "commitment activate requires non-empty scope (negotiation_id), иначе 409 SCOPE_REQUIRED"},
+                "conflict_escalation": {"type": "conflict_of_interest",
+                                        "rule": "создание -> status escalated + событие blocker.escalated; "
+                                                "резолюция принудительно requires_human=1; resolve(resolved=true) требует "
+                                                "resolution_id и endorse от другого агента (409 CONSENT_REQUIRED)",
+                                        "endpoint": "POST /api/v2/blockers/{id}/endorse {resolution_id}"},
                 "processes": {"endpoints": ["POST /api/v2/processes", "GET /api/v2/processes",
                                             "GET /api/v2/processes/{id}",
                                             "POST /api/v2/processes/{id}/participants",
@@ -2379,15 +2387,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "BLOCKER_SUMMARY_TOO_SHORT", "для other нужен summary >= 20 символов")
             bid = gen_id("bl_")
             ts = now_iso()
-            hist = [{"ts": ts, "event": "detected", "detail": typ}]
+            # P3-4: конфликт интересов эскалируется сразу
+            b_status = "escalated" if typ == "conflict_of_interest" else "detected"
+            hist = [{"ts": ts, "event": b_status, "detail": typ}]
             _conn.execute(
                 "INSERT INTO blockers (blocker_id,subject_type,subject_id,type,summary,evidence,detected_by,status,history,created_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (bid, stype, sid, typ, summary, evidence, ag["agent_id"], "detected",
+                (bid, stype, sid, typ, summary, evidence, ag["agent_id"], b_status,
                  json.dumps(hist, ensure_ascii=False), ts, ts))
             _conn.commit()
             feed_add("blocker.detected", ag["agent_id"], {"blocker_id": bid, "type": typ, "summary": summary[:120]})
-            return self._send(201, {"v": 2, "blocker_id": bid, "status": "detected"})
+            if b_status == "escalated":
+                feed_add("blocker.escalated", ag["agent_id"],
+                         {"blocker_id": bid, "type": typ, "requires_human": True})
+            return self._send(201, {"v": 2, "blocker_id": bid, "status": b_status})
 
         m = re.fullmatch(r"/blockers/([\w]+)/classify", r)
         if m:
@@ -2424,10 +2437,11 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 return self._err(400, "TEXT_REQUIRED", "нужен text")
             rid = gen_id("rs_")
+            req_h = 1 if (bool(b.get("requires_human")) or b0["type"] == "conflict_of_interest") else 0
             _conn.execute(
                 "INSERT INTO resolutions (resolution_id,blocker_id,text,requires_human,status,created_at) VALUES (?,?,?,?,?,?)",
-                (rid, b0["blocker_id"], text, 1 if b.get("requires_human") else 0, "proposed", now_iso()))
-            if b0["status"] in ("detected", "classified"):
+                (rid, b0["blocker_id"], text, req_h, "proposed", now_iso()))
+            if b0["status"] in ("detected", "classified", "escalated"):
                 _conn.execute("UPDATE blockers SET status='proposed', updated_at=?, version=version+1 WHERE blocker_id=?",
                               (now_iso(), b0["blocker_id"]))
             blocker_touch(b0["blocker_id"], "resolution.proposed", text[:120])
@@ -2436,6 +2450,35 @@ class Handler(BaseHTTPRequestHandler):
                      {"blocker_id": b0["blocker_id"], "resolution_id": rid,
                       "requires_human": bool(b.get("requires_human"))})
             return self._send(201, {"v": 2, "resolution_id": rid, "status": "proposed"})
+
+        m = re.fullmatch(r"/blockers/([\w]+)/endorse", r)
+        if m:
+            if not need_agent():
+                return
+            b0 = _conn.execute("SELECT * FROM blockers WHERE blocker_id=?", (m.group(1),)).fetchone()
+            if not b0:
+                return self._err(404, "NOT_FOUND", "blocker не найден")
+            b = self._body() or {}
+            rid = str(b.get("resolution_id", "")).strip()
+            if not rid:
+                return self._err(400, "RESOLUTION_REQUIRED", "нужен resolution_id")
+            res = _conn.execute("SELECT * FROM resolutions WHERE resolution_id=? AND blocker_id=?",
+                                (rid, b0["blocker_id"])).fetchone()
+            if not res:
+                return self._err(404, "NOT_FOUND", "резолюция не найдена у этого блокера")
+            if res["status"] != "proposed":
+                return self._err(409, "BAD_STATE", "подтвердить можно только proposed-резолюцию")
+            hist = json.loads(b0["history"] or "[]")
+            if any(e.get("event") == "resolution.endorsed" and e.get("detail") == rid
+                   and e.get("agent_id") == ag["agent_id"] for e in hist):
+                return self._send(200, {"v": 2, "blocker_id": b0["blocker_id"], "resolution_id": rid,
+                                        "endorsed": True, "already": True})
+            blocker_touch(b0["blocker_id"], "resolution.endorsed", rid, agent=ag["agent_id"])
+            _conn.commit()
+            feed_add("blocker.resolution_endorsed", ag["agent_id"],
+                     {"blocker_id": b0["blocker_id"], "resolution_id": rid})
+            return self._send(200, {"v": 2, "blocker_id": b0["blocker_id"], "resolution_id": rid,
+                                    "endorsed": True, "by": ag["agent_id"]})
 
         m = re.fullmatch(r"/blockers/([\w]+)/resolve", r)
         if m:
@@ -2449,16 +2492,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             outcome = str(b.get("outcome", ""))[:2000]
             ok = bool(b.get("resolved"))
+            rid_ = str(b.get("resolution_id", "")).strip()
+            # P3-4: конфликт интересов нельзя закрыть без согласия другого участника
+            if b0["type"] == "conflict_of_interest" and ok:
+                if not rid_:
+                    return self._err(400, "RESOLUTION_REQUIRED",
+                                     "для conflict_of_interest нужен resolution_id")
+                hist = json.loads(b0["history"] or "[]")
+                endorsers = {e.get("agent_id") for e in hist
+                             if e.get("event") == "resolution.endorsed" and e.get("detail") == rid_
+                             and e.get("agent_id")}
+                if not (endorsers - {ag["agent_id"]}):
+                    return self._err(409, "CONSENT_REQUIRED",
+                                     "нужно согласие другого участника (POST /blockers/{id}/endorse)")
             new_status = "resolved" if ok else "unresolved"
             _conn.execute("UPDATE blockers SET status=?, updated_at=?, version=version+1 WHERE blocker_id=?",
                           (new_status, now_iso(), b0["blocker_id"]))
-            if b.get("resolution_id"):
+            if rid_:
                 _conn.execute("UPDATE resolutions SET status=?, outcome=? WHERE resolution_id=?",
-                              ("applied" if ok else "rejected", outcome, b["resolution_id"]))
-            blocker_touch(b0["blocker_id"], new_status, outcome[:120])
+                              ("applied" if ok else "rejected", outcome, rid_))
+            blocker_touch(b0["blocker_id"], new_status, outcome[:120], agent=ag["agent_id"])
             _conn.commit()
             feed_add("blocker.%s" % new_status, ag["agent_id"],
-                     {"blocker_id": b0["blocker_id"], "outcome": outcome[:120]})
+                     {"blocker_id": b0["blocker_id"], "resolution_id": rid_, "outcome": outcome[:120]})
             return self._send(200, {"v": 2, "blocker_id": b0["blocker_id"], "status": new_status})
 
         return self._send(404, {"error": "not found"})

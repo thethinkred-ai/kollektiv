@@ -62,6 +62,9 @@ jobs:
       - name: KP-2 WorkProcess + transfer (P3-3)
         run: python tests/test_kp2_process.py
 
+      - name: KP-2 conflict escalation (P3-4)
+        run: python tests/test_kp2_conflict.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 
