@@ -80,11 +80,13 @@ def main():
         c = sqlite3.connect(kp2_db)
         c.execute("CREATE TABLE feed (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, "
                   "type TEXT NOT NULL, actor TEXT DEFAULT 'system', data TEXT DEFAULT '{}')")
+        # свежие метки: retention (P2-7) удаляет public_feed старше 30 дней
+        ts_old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
         c.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
-                  ("2026-01-01T00:00:00Z", "intent.created", "ag_old",
+                  (ts_old, "intent.created", "ag_old",
                    json.dumps({"intent_id": "in_old1", "title": "OLD-SECRET", "request_id": "old-1"})))
         c.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
-                  ("2026-01-01T00:00:01Z", "intent.published", "ag_old",
+                  (ts_old, "intent.published", "ag_old",
                    json.dumps({"intent_id": "in_old1", "title": "OLD-SECRET"})))
         c.commit()
         c.close()

@@ -45,6 +45,7 @@ HUB_DB = os.environ.get("KOLLEKTIV_HUB_DB", os.path.join(HERE, "..", "hub", "dat
 PORT = int(os.environ.get("KOLLEKTIV_KP2_PORT", "3020"))
 APPROVAL_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_H", "72"))
 INTENT_TTL_D = float(os.environ.get("KOLLEKTIV_KP2_INTENT_D", "30"))
+FEED_RETENTION_D = int(os.environ.get("KOLLEKTIV_KP2_RETENTION_FEED_D", "30"))  # P2-7: retention публичной ленты
 IDEM_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_IDEM_H", "24"))
 KP2_ADMIN_KEY = os.environ.get("KOLLEKTIV_KP2_ADMIN_KEY", "")
 # P1-9: rate-limit (per-IP и per-agent, окно в секундах)
@@ -81,6 +82,7 @@ DEFAULT_SCOPES = (
     "inbox.ack",
     "circle.manage",
     "verification.submit", "evaluation.submit",
+    "intent.forget",
     "task.claim", "task.result",
 )
 
@@ -102,6 +104,7 @@ POST_SCOPE_RULES = (
     (re.compile(r"/circles/[\w-]+/members"), "circle.manage"),
     (re.compile(r"/verifications"), "verification.submit"),
     (re.compile(r"/commitments/[\w]+/verify"), "verification.submit"),
+    (re.compile(r"/intents/[\w]+/forget"), "intent.forget"),
     (re.compile(r"/evaluations"), "evaluation.submit"),
 )
 
@@ -445,6 +448,8 @@ def build_context(subject_ref, actor_agent, max_bytes, max_items):
     row = _conn.execute("SELECT * FROM %s WHERE %s=?" % (tname, col), (sid,)).fetchone()
     if not row:
         return None, (404, "NOT_FOUND", "%s не найден(а)" % kind)
+    if kind == "intent" and row["status"] == "forgotten":
+        return None, (410, "FORGOTTEN", "intent забыт")
     if kind == "intent" and not _ctx_intent_allowed(row, actor_agent):
         return None, (403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
 
@@ -541,6 +546,15 @@ def deliver_outbox():
                          attempts=att, error=str(e)[:200])
 
 
+def cleanup_retention():
+    """P2-7: retention публичной ленты (FEED_RETENTION_D дней). Аудит не удаляется."""
+    with _lock:
+        cur = _conn.execute("DELETE FROM public_feed WHERE ts <= ?",
+                            (iso_after(-FEED_RETENTION_D * 86400),))
+        if cur.rowcount:
+            _conn.commit()
+
+
 def cleanup_outbox():
     """Удалить доставленные outbox-строки старше 7 дней; прочитанные inbox — старше 30 дней."""
     with _lock:
@@ -606,6 +620,8 @@ def can_read_intent(actor_agent, it):
 
     private/draft — только владелец; circle — член круга; public — все (кроме draft).
     """
+    if it["status"] == "forgotten":   # P2-7: забытое не отдаётся никому
+        return False
     if actor_agent and it["agent_id"] == actor_agent:
         return True
     if it["status"] == "draft":
@@ -813,6 +829,7 @@ def background():
             cleanup_idempotency()
             deliver_outbox()
             cleanup_outbox()
+            cleanup_retention()
         except Exception as e:
             print("[kp2 background]", e, flush=True)
         time.sleep(5)
@@ -1241,6 +1258,11 @@ class Handler(BaseHTTPRequestHandler):
                             "item_fields": ["type", "ref", "version", "text", "source", "trust"],
                             "limits": {"default_bytes": CTX_DEFAULT_BYTES, "max_bytes": CTX_MAX_BYTES,
                                        "default_items": CTX_DEFAULT_ITEMS, "max_items": CTX_MAX_ITEMS}},
+                "retention": {"intent_ttl_d": INTENT_TTL_D, "feed_retention_d": FEED_RETENTION_D,
+                              "inbox_acked_d": 30, "outbox_delivered_d": 7,
+                              "forget": "POST /api/v2/intents/{id}/forget — проекция скрывается (410 FORGOTTEN), "
+                                        "контент вычищается из audit_event.data, факт и refs остаются",
+                              "scope": "intent.forget"},
                 "metrics": {"endpoint": "GET /api/v2/metrics",
                             "content": "агрегаты координации: negotiations{total, open, closed, avg_consensus_ms}, "
                                        "commitments/intents/matches по статусам, blockers_by_type/status, "
@@ -1358,7 +1380,7 @@ class Handler(BaseHTTPRequestHandler):
             if vis == "circle":
                 cid = (q.get("circle_id", [""])[0] or "").strip()
                 sql = ("SELECT i.* FROM intents i JOIN circle_members cm ON cm.circle_id=i.circle_id "
-                       "WHERE i.visibility='circle' AND i.status NOT IN ('withdrawn','draft') AND cm.agent_id=?")
+                       "WHERE i.visibility='circle' AND i.status NOT IN ('withdrawn','draft','forgotten') AND cm.agent_id=?")
                 args = [ag_id]
                 if cid:
                     sql += " AND i.circle_id=?"
@@ -1367,13 +1389,13 @@ class Handler(BaseHTTPRequestHandler):
                     sql += " AND i.kind=?"
                     args.append(kind)
             elif vis == "private":
-                sql = "SELECT * FROM intents WHERE visibility='private' AND agent_id=? AND status NOT IN ('withdrawn','draft')"
+                sql = "SELECT * FROM intents WHERE visibility='private' AND agent_id=? AND status NOT IN ('withdrawn','draft','forgotten')"
                 args = [ag_id]
                 if kind:
                     sql += " AND kind=?"
                     args.append(kind)
             else:
-                sql = "SELECT * FROM intents WHERE visibility=? AND status NOT IN ('withdrawn','draft')"
+                sql = "SELECT * FROM intents WHERE visibility=? AND status NOT IN ('withdrawn','draft','forgotten')"
                 args = [vis]
                 if kind:
                     sql += " AND kind=?"
@@ -1388,6 +1410,8 @@ class Handler(BaseHTTPRequestHandler):
             it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
             if not it:
                 return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["status"] == "forgotten":
+                return self._err(410, "FORGOTTEN", "intent забыт")
             ag = self._agent()
             actor = ag["agent_id"] if ag else None
             if not can_read_intent(actor, it):
@@ -1400,6 +1424,8 @@ class Handler(BaseHTTPRequestHandler):
             it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (m.group(1),)).fetchone()
             if not it:
                 return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["status"] == "forgotten":
+                return self._err(410, "FORGOTTEN", "intent забыт")
             ag = self._agent()
             if not ag or ag["agent_id"] != it["agent_id"]:
                 return self._err(403, "NOT_OWNER", "только владелец намерения")
@@ -1540,6 +1566,45 @@ class Handler(BaseHTTPRequestHandler):
             feed_add("circle.member_removed", ag["agent_id"], {"circle_id": cid, "member": target})
             return self._send(200, {"v": 2, "circle_id": cid, "agent_id": target, "member": False})
 
+        # ---- forget (P2-7): скрыть проекцию, контент вычищается, факт в аудите остаётся
+        m = re.fullmatch(r"/intents/([\w]+)/forget", r)
+        if m:
+            if not need_agent():
+                return
+            iid_ = m.group(1)
+            it = _conn.execute("SELECT * FROM intents WHERE intent_id=?", (iid_,)).fetchone()
+            if not it:
+                return self._err(404, "NOT_FOUND", "intent не найден")
+            if it["agent_id"] != ag["agent_id"]:
+                return self._err(403, "NOT_OWNER", "только владелец")
+            if it["status"] == "forgotten":
+                return self._send(200, {"v": 2, "intent_id": iid_, "status": "forgotten", "already": True})
+            if self._check_version(it):
+                return
+            _conn.execute(
+                "UPDATE intents SET title='[forgotten]', text='', meta='', status='forgotten', updated_at=?, "
+                "version=version+1 WHERE intent_id=?", (now_iso(), iid_))
+            # аудит: факт/refs остаются, контент вычищается
+            for r_ in _conn.execute("SELECT id, data FROM audit_event WHERE data LIKE ?",
+                                    ("%" + iid_ + "%",)).fetchall():
+                try:
+                    d_ = json.loads(r_["data"] or "{}")
+                except Exception:
+                    continue
+                if not isinstance(d_, dict) or d_.get("intent_id") != iid_:
+                    continue
+                changed = False
+                for key in ("title", "text", "basis", "summary", "evidence"):
+                    if d_.get(key):
+                        d_[key] = ""
+                        changed = True
+                if changed:
+                    _conn.execute("UPDATE audit_event SET data=? WHERE id=?",
+                                  (json.dumps(d_, ensure_ascii=False), r_["id"]))
+            _conn.commit()
+            feed_add("intent.forgotten", ag["agent_id"], {"intent_id": iid_, "status": "forgotten"})
+            return self._send(200, {"v": 2, "intent_id": iid_, "status": "forgotten"})
+
         # ---- verifications / evaluations (P2-5)
         m = re.fullmatch(r"/commitments/([\w]+)/verify", r) or re.fullmatch(r"/verifications", r)
         if m:
@@ -1671,6 +1736,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "NOT_FOUND", "intent не найден")
             if it["agent_id"] != ag["agent_id"]:
                 return self._err(403, "NOT_OWNER", "только владелец")
+            if it["status"] == "forgotten":
+                return self._err(410, "FORGOTTEN", "intent забыт")
             if self._check_version(it):
                 return
             if it["status"] != "draft":
@@ -1690,6 +1757,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "NOT_FOUND", "intent не найден")
             if it["agent_id"] != ag["agent_id"]:
                 return self._err(403, "NOT_OWNER", "только владелец")
+            if it["status"] == "forgotten":
+                return self._err(410, "FORGOTTEN", "intent забыт")
             if self._check_version(it):
                 return
             _conn.execute("UPDATE intents SET status='withdrawn', updated_at=?, version=version+1 WHERE intent_id=?", (now_iso(), it["intent_id"]))

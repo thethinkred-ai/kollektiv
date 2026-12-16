@@ -50,6 +50,9 @@ jobs:
       - name: KP-2 verification/evaluation (P2-5)
         run: python tests/test_kp2_verification.py
 
+      - name: KP-2 retention/forget (P2-7)
+        run: python tests/test_kp2_retention.py
+
       - name: KP-2 scopes (P0-3)
         run: python tests/test_kp2_scopes.py
 
