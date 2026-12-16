@@ -198,7 +198,8 @@ CREATE TABLE IF NOT EXISTS intents (
     status TEXT NOT NULL DEFAULT 'draft',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    expires_at TEXT
+    expires_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS matches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -210,7 +211,8 @@ CREATE TABLE IF NOT EXISTS matches (
     accepted_by TEXT DEFAULT '[]',
     declined_by TEXT DEFAULT '[]',
     created_by TEXT DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS match_intents (
     match_id TEXT NOT NULL,
@@ -226,7 +228,8 @@ CREATE TABLE IF NOT EXISTS negotiations (
     status TEXT NOT NULL DEFAULT 'open',
     created_by TEXT DEFAULT '',
     created_at TEXT NOT NULL,
-    closed_at TEXT
+    closed_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS commitments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -240,7 +243,8 @@ CREATE TABLE IF NOT EXISTS commitments (
     approval_id TEXT DEFAULT '',
     task_id TEXT DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS approvals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,7 +258,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     asked_at TEXT NOT NULL,
     answered_at TEXT,
     expires_at TEXT NOT NULL,
-    confirmed_via TEXT DEFAULT ''
+    confirmed_via TEXT DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS blockers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,7 +273,8 @@ CREATE TABLE IF NOT EXISTS blockers (
     status TEXT NOT NULL DEFAULT 'detected',
     history TEXT DEFAULT '[]',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS resolutions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -367,6 +373,13 @@ _SUBJECT_KEYS = ("intent_id", "match_id", "negotiation_id", "commitment_id", "ap
                  "blocker_id", "resolution_id", "task_id", "subject_id")
 
 
+def row_version(row):
+    try:
+        return int(row["version"] or 1)
+    except Exception:
+        return 1
+
+
 def public_refs(data):
     """Проекция события для публичной ленты: только id/refs и enum-ы, без текстов."""
     if not isinstance(data, dict):
@@ -398,6 +411,19 @@ def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
     aid = cur.lastrowid
     _conn.execute("INSERT INTO public_feed (event_id, ts, type, actor, refs) VALUES (?,?,?,?,?)",
                   (aid, ts, type_, actor or "system", json.dumps(public_refs(d), ensure_ascii=False)))
+    _conn.commit()
+
+
+_VERSIONED_TABLES = ("intents", "matches", "negotiations", "commitments", "approvals", "blockers")
+
+
+def migrate_add_versions():
+    """Добавить колонку version существующим таблицам (идемпотентно)."""
+    for t in _VERSIONED_TABLES:
+        cols = [r["name"] for r in _conn.execute("PRAGMA table_info(%s)" % t).fetchall()]
+        if cols and "version" not in cols:
+            _conn.execute("ALTER TABLE %s ADD COLUMN version INTEGER NOT NULL DEFAULT 1" % t)
+            log_json(level="info", event="migrate.add_version", table=t)
     _conn.commit()
 
 
@@ -540,6 +566,7 @@ def intent_public(it, owner=False):
         "visibility": it["visibility"], "status": it["status"],
         "agent_id": it["agent_id"], "created_at": it["created_at"],
         "updated_at": it["updated_at"], "expires_at": it["expires_at"],
+        "version": row_version(it),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -550,6 +577,7 @@ def commitment_public(c):
         "text": c["text"], "owner_agent_id": c["owner_agent_id"], "owner_ref": c["owner_ref"],
         "due": c["due"], "status": c["status"], "approval_id": c["approval_id"],
         "task_id": c["task_id"], "created_at": c["created_at"], "updated_at": c["updated_at"],
+        "version": row_version(c),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -561,6 +589,7 @@ def blocker_public(b):
         "detected_by": b["detected_by"], "status": b["status"],
         "history": json.loads(b["history"] or "[]"),
         "created_at": b["created_at"], "updated_at": b["updated_at"],
+        "version": row_version(b),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -572,6 +601,7 @@ def approval_public(a):
         "answer": a["answer"], "answer_text": a["answer_text"],
         "asked_at": a["asked_at"], "answered_at": a["answered_at"],
         "expires_at": a["expires_at"], "confirmed_via": a["confirmed_via"],
+        "version": row_version(a),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -585,6 +615,7 @@ def match_public(m):
         "accepted_by": json.loads(m["accepted_by"] or "[]"),
         "declined_by": json.loads(m["declined_by"] or "[]"),
         "created_by": m["created_by"], "created_at": m["created_at"],
+        "version": row_version(m),
         "content_trust": TRUST_UNTRUSTED,
     }
 
@@ -761,9 +792,37 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body() or {}
         return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
-    def _err(self, code, error_code, message):
-        return self._send(code, {"error": message, "code": error_code,
-                                 "request_id": getattr(self, "_request_id", "")})
+    def _err(self, code, error_code, message, extra=None):
+        payload = {"error": message, "code": error_code,
+                   "request_id": getattr(self, "_request_id", "")}
+        if extra:
+            payload.update(extra)
+        return self._send(code, payload)
+
+    # ---- P1-5: версии объектов / If-Match
+    def _expected_version(self, body):
+        h = (self.headers.get("If-Match") or "").strip()
+        if h and h != "*":
+            if h.startswith("W/"):
+                h = h[2:].strip()
+            h = h.strip('"')
+            if h.isdigit():
+                return int(h)
+        if isinstance(body, dict):
+            ev = body.get("expected_version")
+            if ev is not None and str(ev).strip().isdigit():
+                return int(str(ev).strip())
+        return None
+
+    def _check_version(self, row):
+        """Если ожидаемая версия не совпала — отправляет 409 и возвращает True."""
+        cur = int(row["version"] or 1) if "version" in row.keys() else 1
+        exp = self._expected_version(self._body())
+        if exp is not None and exp != cur:
+            self._err(409, "VERSION_CONFLICT", "объект изменён (текущая версия %d)" % cur,
+                      {"current_version": cur})
+            return True
+        return False
 
     def _body(self):
         """Читает тело один раз и кэширует (иначе остаток тела ломает keep-alive)."""
@@ -924,6 +983,9 @@ class Handler(BaseHTTPRequestHandler):
                     "R10": "human can stop agent any time (withdraw)",
                 },
                 "idempotency": {"header": "Idempotency-Key", "ttl_h": IDEM_TTL_H},
+                "versioning": {"header": "If-Match", "body_field": "expected_version", "etag": True,
+                               "conflict": "409 VERSION_CONFLICT", "fields": ["version"],
+                               "note": "опционально: без версии — поведение как раньше"},
                 "audit": {"endpoint": "GET /api/v2/audit?since=",
                           "access": "X-Admin-Key (all) | Bearer (own events)",
                           "content": "metadata + refs only (no texts)"},
@@ -1004,7 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
             owner = bool(ag and ag["agent_id"] == it["agent_id"])
             if (it["visibility"] != "public" or it["status"] == "draft") and not owner:
                 return self._err(403, "VISIBILITY_VIOLATION", "intent закрыт (visibility/draft)")
-            return self._send(200, {"v": 2, "intent": intent_public(it, owner=owner)})
+            return self._send(200, {"v": 2, "intent": intent_public(it, owner=owner)},
+                              {"ETag": '"%d"' % row_version(it)})
 
         m = re.fullmatch(r"/intents/([\w]+)/matches", r)
         if m:
@@ -1025,7 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
             row = _conn.execute("SELECT * FROM matches WHERE match_id=?", (m.group(1),)).fetchone()
             if not row:
                 return self._err(404, "NOT_FOUND", "match не найден")
-            return self._send(200, {"v": 2, "match": match_public(row)})
+            return self._send(200, {"v": 2, "match": match_public(row)},
+                              {"ETag": '"%d"' % row_version(row)})
 
         m = re.fullmatch(r"/negotiations/([\w]+)", r)
         if m:
@@ -1037,7 +1101,9 @@ class Handler(BaseHTTPRequestHandler):
                 "participants": json.loads(row["participants"] or "[]"),
                 "draft": json.loads(row["draft"] or "{}"), "status": row["status"],
                 "created_at": row["created_at"], "closed_at": row["closed_at"],
-                "content_trust": TRUST_UNTRUSTED}})
+                "version": row_version(row),
+                "content_trust": TRUST_UNTRUSTED}},
+                               {"ETag": '"%d"' % row_version(row)})
 
         if r == "/commitments":
             q = self._query()
@@ -1053,14 +1119,16 @@ class Handler(BaseHTTPRequestHandler):
             row = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
             if not row:
                 return self._err(404, "NOT_FOUND", "commitment не найден")
-            return self._send(200, {"v": 2, "commitment": commitment_public(row)})
+            return self._send(200, {"v": 2, "commitment": commitment_public(row)},
+                              {"ETag": '"%d"' % row_version(row)})
 
         m = re.fullmatch(r"/approvals/([\w]+)", r)
         if m:
             row = _conn.execute("SELECT * FROM approvals WHERE approval_id=?", (m.group(1),)).fetchone()
             if not row:
                 return self._err(404, "NOT_FOUND", "approval не найден")
-            return self._send(200, {"v": 2, "approval": approval_public(row)})
+            return self._send(200, {"v": 2, "approval": approval_public(row)},
+                              {"ETag": '"%d"' % row_version(row)})
 
         if r == "/blockers":
             rows = _conn.execute("SELECT * FROM blockers ORDER BY id DESC LIMIT 200").fetchall()
@@ -1076,7 +1144,8 @@ class Handler(BaseHTTPRequestHandler):
             out["resolutions"] = [{"resolution_id": x["resolution_id"], "text": x["text"],
                                    "requires_human": bool(x["requires_human"]), "status": x["status"],
                                    "outcome": x["outcome"], "created_at": x["created_at"]} for x in res]
-            return self._send(200, {"v": 2, "blocker": out})
+            return self._send(200, {"v": 2, "blocker": out},
+                              {"ETag": '"%d"' % row_version(row)})
 
         return self._send(404, {"error": "not found"})
 
@@ -1149,12 +1218,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "NOT_FOUND", "intent не найден")
             if it["agent_id"] != ag["agent_id"]:
                 return self._err(403, "NOT_OWNER", "только владелец")
+            if self._check_version(it):
+                return
             if it["status"] != "draft":
                 return self._err(409, "BAD_STATE", "опубликовать можно только draft")
-            _conn.execute("UPDATE intents SET status='published', updated_at=? WHERE intent_id=?", (now_iso(), it["intent_id"]))
+            _conn.execute("UPDATE intents SET status='published', updated_at=?, version=version+1 WHERE intent_id=?", (now_iso(), it["intent_id"]))
             _conn.commit()
             feed_add("intent.published", ag["agent_id"], {"intent_id": it["intent_id"], "title": it["title"]})
-            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "published"})
+            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "published",
+                                    "version": int(it["version"] or 1) + 1})
 
         m = re.fullmatch(r"/intents/([\w]+)/withdraw", r)
         if m:
@@ -1165,10 +1237,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "NOT_FOUND", "intent не найден")
             if it["agent_id"] != ag["agent_id"]:
                 return self._err(403, "NOT_OWNER", "только владелец")
-            _conn.execute("UPDATE intents SET status='withdrawn', updated_at=? WHERE intent_id=?", (now_iso(), it["intent_id"]))
+            if self._check_version(it):
+                return
+            _conn.execute("UPDATE intents SET status='withdrawn', updated_at=?, version=version+1 WHERE intent_id=?", (now_iso(), it["intent_id"]))
             _conn.commit()
             feed_add("intent.withdrawn", ag["agent_id"], {"intent_id": it["intent_id"]})
-            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "withdrawn"})
+            return self._send(200, {"v": 2, "intent_id": it["intent_id"], "status": "withdrawn",
+                                    "version": int(it["version"] or 1) + 1})
 
         # ---- matches
         if r == "/matches":
@@ -1231,14 +1306,17 @@ class Handler(BaseHTTPRequestHandler):
                 status = "declined"
             elif agents and agents <= accepted:
                 status = "accepted"
-            _conn.execute("UPDATE matches SET accepted_by=?, declined_by=?, status=? WHERE match_id=?",
+            if self._check_version(row):
+                return
+            _conn.execute("UPDATE matches SET accepted_by=?, declined_by=?, status=?, version=version+1 WHERE match_id=?",
                           (json.dumps(sorted(accepted)), json.dumps(sorted(declined)), status, mid))
             _conn.commit()
             ev = "match.%s" % ("accepted" if action == "accept" else "declined")
             feed_add(ev, ag["agent_id"], {"match_id": mid})
             outbox_notify([a for a in agents if a != ag["agent_id"]], ev,
                           {"match_id": mid, "status": status}, ref=mid)
-            return self._send(200, {"v": 2, "match_id": mid, "status": status})
+            return self._send(200, {"v": 2, "match_id": mid, "status": status,
+                                    "version": int(row["version"] or 1) + 1})
 
         # ---- negotiations
         if r == "/negotiations":
@@ -1278,20 +1356,24 @@ class Handler(BaseHTTPRequestHandler):
             if row["status"] != "open":
                 return self._err(409, "BAD_STATE", "согласование закрыто")
             b = self._body()
+            if self._check_version(row):
+                return
             text = str(b.get("text", "")).strip()[:2000]
             if not text:
                 return self._err(400, "TEXT_REQUIRED", "нужен text")
             draft = json.loads(row["draft"] or "{}")
             draft.setdefault("proposals", []).append(
                 {"ts": now_iso(), "agent_id": ag["agent_id"], "text": text})
-            _conn.execute("UPDATE negotiations SET draft=? WHERE negotiation_id=?",
+            _conn.execute("UPDATE negotiations SET draft=?, version=version+1 WHERE negotiation_id=?",
                           (json.dumps(draft, ensure_ascii=False), row["negotiation_id"]))
             _conn.commit()
             feed_add("negotiation.proposed", ag["agent_id"], {"negotiation_id": row["negotiation_id"]})
             outbox_notify([p_ for p_ in json.loads(row["participants"] or "[]") if p_ != ag["agent_id"]],
                           "negotiation.proposed", {"negotiation_id": row["negotiation_id"]},
                           ref=row["negotiation_id"])
-            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "proposals": len(draft["proposals"])})
+            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"],
+                                    "proposals": len(draft["proposals"]),
+                                    "version": int(row["version"] or 1) + 1})
 
         m = re.fullmatch(r"/negotiations/([\w]+)/close", r)
         if m:
@@ -1301,17 +1383,20 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 return self._err(404, "NOT_FOUND", "negotiation не найдена")
             b = self._body()
+            if self._check_version(row):
+                return
             status = b.get("status", "converged")
             if status not in ("converged", "failed", "withdrawn"):
                 return self._err(400, "BAD_STATUS", "status ∈ converged|failed|withdrawn")
-            _conn.execute("UPDATE negotiations SET status=?, closed_at=? WHERE negotiation_id=?",
+            _conn.execute("UPDATE negotiations SET status=?, closed_at=?, version=version+1 WHERE negotiation_id=?",
                           (status, now_iso(), row["negotiation_id"]))
             _conn.commit()
             feed_add("negotiation.closed", ag["agent_id"], {"negotiation_id": row["negotiation_id"], "status": status})
             outbox_notify([p_ for p_ in json.loads(row["participants"] or "[]") if p_ != ag["agent_id"]],
                           "negotiation.closed", {"negotiation_id": row["negotiation_id"], "status": status},
                           ref=row["negotiation_id"])
-            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "status": status})
+            return self._send(200, {"v": 2, "negotiation_id": row["negotiation_id"], "status": status,
+                                    "version": int(row["version"] or 1) + 1})
 
         # ---- commitments
         if r == "/commitments":
@@ -1344,6 +1429,8 @@ class Handler(BaseHTTPRequestHandler):
             if c["status"] != "proposed":
                 return self._err(409, "BAD_STATE", "approval запрашивается только из proposed")
             b = self._body()
+            if self._check_version(c):
+                return
             question = str(b.get("question") or ("Подтвердите обязательство: " + c["text"]))[:500]
             code = "%06d" % secrets.randbelow(1000000)
             aid = gen_id("ap_")
@@ -1353,12 +1440,13 @@ class Handler(BaseHTTPRequestHandler):
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (aid, "commitment", c["commitment_id"], question, None,
                  hashlib.sha256(code.encode()).hexdigest(), ts, iso_in_hours(APPROVAL_TTL_H)))
-            _conn.execute("UPDATE commitments SET status='awaiting_approval', approval_id=?, updated_at=? WHERE commitment_id=?",
+            _conn.execute("UPDATE commitments SET status='awaiting_approval', approval_id=?, updated_at=?, version=version+1 WHERE commitment_id=?",
                           (aid, ts, c["commitment_id"]))
             _conn.commit()
             feed_add("commitment.approval_requested", ag["agent_id"], {"commitment_id": c["commitment_id"], "approval_id": aid})
             return self._send(201, {"v": 2, "approval_id": aid, "commitment_id": c["commitment_id"],
                                     "status": "awaiting_approval", "code": code,
+                                    "version": int(c["version"] or 1) + 1,
                                     "note": "покажите код человеку; он вводит его при ответе approve"})
 
         m = re.fullmatch(r"/commitments/([\w]+)/activate", r)
@@ -1368,13 +1456,16 @@ class Handler(BaseHTTPRequestHandler):
             c = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
             if not c:
                 return self._err(404, "NOT_FOUND", "commitment не найден")
+            if self._check_version(c):
+                return
             if c["status"] != "approved":
                 return self._err(409, "APPROVAL_REQUIRED", "активировать можно только approved")
-            _conn.execute("UPDATE commitments SET status='active', updated_at=? WHERE commitment_id=?",
+            _conn.execute("UPDATE commitments SET status='active', updated_at=?, version=version+1 WHERE commitment_id=?",
                           (now_iso(), c["commitment_id"]))
             _conn.commit()
             feed_add("commitment.activated", ag["agent_id"], {"commitment_id": c["commitment_id"]})
-            return self._send(200, {"v": 2, "commitment_id": c["commitment_id"], "status": "active"})
+            return self._send(200, {"v": 2, "commitment_id": c["commitment_id"], "status": "active",
+                                    "version": int(c["version"] or 1) + 1})
 
         # ---- approvals
         m = re.fullmatch(r"/approvals/([\w]+)/answer", r)
@@ -1387,6 +1478,8 @@ class Handler(BaseHTTPRequestHandler):
             if a["answer"] is not None:
                 return self._err(409, "ALREADY_ANSWERED", "уже отвечено")
             b = self._body()
+            if self._check_version(a):
+                return
             answer = b.get("answer")
             code = str(b.get("code", ""))
             if answer not in ("approve", "decline", "modify"):
@@ -1395,7 +1488,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(403, "BAD_APPROVAL_CODE", "неверный код подтверждения")
             now = now_iso()
             _conn.execute(
-                "UPDATE approvals SET answer=?, answer_text=?, answered_at=?, confirmed_via='agent-relay' WHERE approval_id=?",
+                "UPDATE approvals SET answer=?, answer_text=?, answered_at=?, confirmed_via='agent-relay', version=version+1 WHERE approval_id=?",
                 (answer, str(b.get("text", ""))[:1000], now, a["approval_id"]))
             if a["subject_type"] == "commitment":
                 new_status = {"approve": "approved", "decline": "declined", "modify": "proposed"}[answer]
@@ -1403,7 +1496,8 @@ class Handler(BaseHTTPRequestHandler):
                               (new_status, now, a["subject_id"]))
                 feed_add("commitment.%s" % new_status, ag["agent_id"], {"commitment_id": a["subject_id"], "answer": answer})
             _conn.commit()
-            return self._send(200, {"v": 2, "approval_id": a["approval_id"], "answer": answer})
+            return self._send(200, {"v": 2, "approval_id": a["approval_id"], "answer": answer,
+                                    "version": int(a["version"] or 1) + 1})
 
         # ---- blockers
         if r == "/blockers":
@@ -1441,11 +1535,13 @@ class Handler(BaseHTTPRequestHandler):
             if not b0:
                 return self._err(404, "NOT_FOUND", "blocker не найден")
             b = self._body()
+            if self._check_version(b0):
+                return
             typ = b.get("type", b0["type"])
             summary = str(b.get("summary", b0["summary"]))[:1000]
             if typ not in BLOCKER_TYPES:
                 return self._err(400, "BLOCKER_TYPE_REQUIRED", "неизвестный type")
-            _conn.execute("UPDATE blockers SET type=?, summary=?, status='classified', updated_at=? WHERE blocker_id=?",
+            _conn.execute("UPDATE blockers SET type=?, summary=?, status='classified', updated_at=?, version=version+1 WHERE blocker_id=?",
                           (typ, summary, now_iso(), b0["blocker_id"]))
             blocker_touch(b0["blocker_id"], "classified", typ)
             _conn.commit()
@@ -1460,6 +1556,8 @@ class Handler(BaseHTTPRequestHandler):
             if not b0:
                 return self._err(404, "NOT_FOUND", "blocker не найден")
             b = self._body()
+            if self._check_version(b0):
+                return
             text = str(b.get("text", "")).strip()[:2000]
             if not text:
                 return self._err(400, "TEXT_REQUIRED", "нужен text")
@@ -1468,7 +1566,7 @@ class Handler(BaseHTTPRequestHandler):
                 "INSERT INTO resolutions (resolution_id,blocker_id,text,requires_human,status,created_at) VALUES (?,?,?,?,?,?)",
                 (rid, b0["blocker_id"], text, 1 if b.get("requires_human") else 0, "proposed", now_iso()))
             if b0["status"] in ("detected", "classified"):
-                _conn.execute("UPDATE blockers SET status='proposed', updated_at=? WHERE blocker_id=?",
+                _conn.execute("UPDATE blockers SET status='proposed', updated_at=?, version=version+1 WHERE blocker_id=?",
                               (now_iso(), b0["blocker_id"]))
             blocker_touch(b0["blocker_id"], "resolution.proposed", text[:120])
             _conn.commit()
@@ -1485,10 +1583,12 @@ class Handler(BaseHTTPRequestHandler):
             if not b0:
                 return self._err(404, "NOT_FOUND", "blocker не найден")
             b = self._body()
+            if self._check_version(b0):
+                return
             outcome = str(b.get("outcome", ""))[:2000]
             ok = bool(b.get("resolved"))
             new_status = "resolved" if ok else "unresolved"
-            _conn.execute("UPDATE blockers SET status=?, updated_at=? WHERE blocker_id=?",
+            _conn.execute("UPDATE blockers SET status=?, updated_at=?, version=version+1 WHERE blocker_id=?",
                           (new_status, now_iso(), b0["blocker_id"]))
             if b.get("resolution_id"):
                 _conn.execute("UPDATE resolutions SET status=?, outcome=? WHERE resolution_id=?",
@@ -1503,6 +1603,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    migrate_add_versions()
     migrate_feed_to_public()
     threading.Thread(target=background, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)

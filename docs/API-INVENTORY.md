@@ -93,6 +93,13 @@ duration_ms, agent_id, code` (без текстов сообщений и ток
 `KOLLEKTIV_KP2_ADMIN_KEY`) или токен агента (только свои события), без `data`. Старая таблица `feed`
 мигрирует при старте (`migrate_feed_to_public`).
 
+**Версии объектов (P1-5):** таблицы `intents, matches, negotiations, commitments, approvals, blockers`
+имеют `version INTEGER DEFAULT 1` (`migrate_add_versions` добавляет колонку старым БД). Поле `version`
+есть во всех объектах ответов; одиночные GET отдают `ETag: "N"`. Изменяющие POST принимают
+`If-Match: "N"` или `expected_version` в теле; при расхождении → `409 VERSION_CONFLICT`
+с `current_version`, объект не меняется; при успехе `version+1` в ответе. Без версии — как раньше.
+В `/api/v2/protocol` — раздел `versioning`.
+
 ### GET
 
 | Путь | Назначение |

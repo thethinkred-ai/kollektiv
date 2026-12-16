@@ -43,5 +43,5 @@
 | K4 | `circle` видимость объявлена, но не реализована (как `private`/`public`) | Этап 6 |
 | K5 | Нет `WorkProcess` (связи намерений в один процесс), нет версий предложений/условий | KP-2 v0.2 |
 | K6 | Нет `Task`/`Artifact`/`Evidence`/`Verification` в KP-2 MVP (исполнительный контур пока KP-1) | Этап 4 / связка с KP-1 |
-| K7 | Нет `idempotency_key`, нет версий объектов; `feed` один (без разделения audit/public) | ⚠️ частично: 15.12.2026 `Idempotency-Key` (P0-5); 16.12.2026 `feed` разделён на `audit_event`/`public_feed` (P1-4); версии объектов — P1-5 |
+| K7 | Нет `idempotency_key`, нет версий объектов; `feed` один (без разделения audit/public) | ✅ закрыто: `Idempotency-Key` (P0-5), `audit_event`/`public_feed` (P1-4), версии объектов + `If-Match`/`409 VERSION_CONFLICT` (P1-5) |
 | K8 | Таймауты: фоновый поток каждые 5 с (approval, intent); TTL задаётся env; при рестарте теряется только таймер, сроки — в БД | ок |

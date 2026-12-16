@@ -43,6 +43,9 @@ jobs:
       - name: KP-2 audit/public feed (P1-4)
         run: python tests/test_kp2_audit.py
 
+      - name: KP-2 versioning (P1-5)
+        run: python tests/test_kp2_versions.py
+
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 
