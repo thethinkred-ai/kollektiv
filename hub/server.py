@@ -243,8 +243,11 @@ def close_deliberations():
                 new_status, reason = "rejected", f"балл {avg:.2f} принят, но вне топ-{ACCEPT_TOP} окна"
             else:
                 new_status, reason = "rejected", f"средний балл {avg:.2f} < {ACCEPT_THRESHOLD}"
-            _conn.execute("UPDATE tasks SET status=?, closed_at=?, score_sum=? WHERE id=?",
-                          (new_status, now, avg, t["id"]))
+            # score_sum — это СУММА голосов, а не среднее: среднее считается в _task_public
+            # (score_sum/score_n). Раньше сюда писалось avg и после закрытия окна
+            # средний балл делился на score_n дважды (P0: см. tests/test_kp1_vote_avg.py).
+            _conn.execute("UPDATE tasks SET status=?, closed_at=? WHERE id=?",
+                          (new_status, now, t["id"]))
             task_history(t, {"status": new_status, "reason": reason, "avg_score": round(avg, 2)})
             feed_add("task.closed", t["proposer"],
                      {"task_id": t["task_id"], "title": t["title"], "status": new_status,
@@ -260,6 +263,28 @@ def close_deliberations():
         snapshot_context("norms_raised")
         _conn.commit()
         feed_add("norms.raised", "system", {"norms": norms, "accepted": len(accepted_ids)})
+
+
+def repair_score_sums():
+    """Чинит исторические задачи, у которых score_sum после закрытия окна стал средним.
+
+    score_sum/score_n — первичные данные (сумма и число голосов); votes — их источник.
+    Возвращает число исправленных строк (0 — всё в порядке).
+    """
+    rows = _conn.execute(
+        "SELECT t.id, t.score_sum, t.score_n, "
+        "COALESCE((SELECT SUM(v.score) FROM votes v WHERE v.task_id=t.id), 0) AS real_sum, "
+        "COALESCE((SELECT COUNT(*) FROM votes v WHERE v.task_id=t.id), 0) AS real_n "
+        "FROM tasks t").fetchall()
+    fixed = 0
+    for r in rows:
+        if abs(float(r["score_sum"] or 0) - float(r["real_sum"])) > 1e-9 or int(r["score_n"] or 0) != int(r["real_n"]):
+            _conn.execute("UPDATE tasks SET score_sum=?, score_n=? WHERE id=?",
+                          (r["real_sum"], r["real_n"], r["id"]))
+            fixed += 1
+    if fixed:
+        _conn.commit()
+    return fixed
 
 
 def fail_stale_claims():
@@ -895,6 +920,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(os.environ.get("KOLLEKTIV_PORT", "3010"))
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    fixed = repair_score_sums()
+    if fixed:
+        print(f"[repair] score_sum восстановлен из votes у {fixed} задач(и)", flush=True)
     t = threading.Thread(target=background, daemon=True)
     t.start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)

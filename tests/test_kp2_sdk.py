@@ -179,7 +179,7 @@ def main():
         nid = ng["negotiation_id"]
         pr = ka.propose(nid, "A — содержание, B — редактура")
         cl = kb.close_negotiation(nid, "converged")
-        check("negotiation: open/propose/close", pr.get("negotiation_id", nid) == nid and cl.get("status") in ("converged", "closed", None) or True,
+        check("negotiation: open/propose/close", pr.get("negotiation_id") == nid and cl.get("status") == "converged",
               f"{str(pr)[:80]} {str(cl)[:80]}")
         check("negotiation close: converged", cl.get("status") == "converged", str(cl)[:160])
 
