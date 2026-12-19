@@ -36,6 +36,12 @@ jobs:
       - name: KP-1 vote average after close (P0)
         run: python tests/test_kp1_vote_avg.py
 
+      - name: KP-1 autonomy level (0..5)
+        run: python tests/test_kp1_autonomy.py
+
+      - name: KP-1 structured result (result_meta)
+        run: python tests/test_kp1_result_meta.py
+
       - name: KP-2 rate limit (P1-9)
         run: python tests/test_kp2_ratelimit.py
 
@@ -83,6 +89,9 @@ jobs:
 
       - name: KP-2 beta request-access
         run: python tests/test_kp2_beta_request.py
+
+      - name: KP-2 autonomy level (L0/L1 read-only)
+        run: python tests/test_kp2_autonomy.py
 
       - name: KP-2 SDK v2
         run: python tests/test_kp2_sdk.py

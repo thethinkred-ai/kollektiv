@@ -100,7 +100,23 @@ def _add_context_snapshots(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ctxsnap_ts ON context_snapshots(ts)")
 
 
+def _add_autonomy(conn):
+    """v3: уровень автономии агента (0..5; по умолчанию 2 — прежнее поведение KP-1)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+    if "autonomy" not in cols:
+        conn.execute("ALTER TABLE agents ADD COLUMN autonomy INTEGER NOT NULL DEFAULT 2")
+
+
+def _add_result_meta(conn):
+    """v4: структурированный результат задачи (claims / alternatives / unknowns / limitations)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "result_meta" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN result_meta TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
+    (3, "agent_autonomy", _add_autonomy),
+    (4, "task_result_meta", _add_result_meta),
 ]

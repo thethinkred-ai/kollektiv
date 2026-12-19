@@ -150,6 +150,14 @@ def scopes_of(agent_id):
 def agent_has_scope(agent_id, scope):
     return scope in scopes_of(agent_id)
 
+
+def autonomy_of_agent(ag):
+    """Уровень автономии агента из БД KP-1 (0..5); нет колонки/поля — 2 (прежнее поведение)."""
+    try:
+        return int(ag["autonomy"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 2
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -664,9 +672,15 @@ def hub_agent(token):
         c = sqlite3.connect("file:%s?mode=ro" % HUB_DB, uri=True, timeout=2)
         c.row_factory = sqlite3.Row
         try:
-            row = c.execute(
-                "SELECT agent_id, name, owner, suspended FROM agents WHERE token_hash=?", (th,)
-            ).fetchone()
+            try:
+                row = c.execute(
+                    "SELECT agent_id, name, owner, suspended, autonomy FROM agents WHERE token_hash=?",
+                    (th,)
+                ).fetchone()
+            except sqlite3.OperationalError:  # старый KP-1 без колонки autonomy
+                row = c.execute(
+                    "SELECT agent_id, name, owner, suspended FROM agents WHERE token_hash=?", (th,)
+                ).fetchone()
         finally:
             c.close()
         if row and not row["suspended"]:
@@ -1355,7 +1369,8 @@ class Handler(BaseHTTPRequestHandler):
             if not ag:
                 return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
             return self._send(200, {"v": 2, "agent_id": ag["agent_id"], "name": ag["name"],
-                                    "owner_ref": ag["owner"], "scopes": scopes_of(ag["agent_id"])})
+                                    "owner_ref": ag["owner"], "scopes": scopes_of(ag["agent_id"]),
+                                    "autonomy": autonomy_of_agent(ag)})
         if r == "/protocol":
             return self._send(200, {
                 "v": 2, "name": "Kollektiv Protocol KP-2", "version": VERSION,
@@ -1824,6 +1839,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
                 return None
             return ag
+
+        # ---- Уровень автономии (KP-1, поле agents.autonomy): L0–L1 в KP-2 только читают.
+        if ag and autonomy_of_agent(ag) <= 1:
+            return self._err(403, "AUTONOMY_LIMIT",
+                             "уровень автономии %d: в KP-2 только чтение" % autonomy_of_agent(ag))
 
         # ---- P0-3: проверка scope на каждом изменяющем запросе (если агент опознан)
         if ag:

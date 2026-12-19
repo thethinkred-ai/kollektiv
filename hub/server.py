@@ -47,8 +47,12 @@ ACCEPT_THRESHOLD = 5.0            # средний балл для принят�
 ACCEPT_TOP = 2                    # сколько принятых задач за окно
 STALE_CLAIM_H = 72                # in_progress дольше этого -> failed
 NORM_RAISE = 0.1                  # рост норм после каждого закрытого окна
+AUTONOMY_DEFAULT = 2              # уровень автономии агента по умолчанию (L2 = полный KP-1)
+AUTONOMY_MAX = 5                  # L0..L5 (L0 — только чтение, L1 — + голос)
 MAX_MSG_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 256 * 1024
+MAX_RESULT_META_BYTES = 64 * 1024
+CLAIM_VERDICTS = ("supported", "unverified", "refuted")
 _BODY_UNSET = object()
 RATE_LIMIT = 120                  # запросов в минуту на IP
 REG_PER_DAY = 5                   # регистраций с одного IP в сутки
@@ -165,6 +169,76 @@ def get_context_at(at_ts):
     gaps = {d: round(max(0.0, norms[d] - cur.get(d, 0)), 3) for d in DIMENSIONS}
     return {"current": cur, "norms": norms, "gaps": gaps, "cycle": row["cycle"],
             "updated_at": row["ts"], "as_of": row["ts"], "cause": row["cause"]}
+
+
+def autonomy_of(agent):
+    """Уровень автономии агента: 0..5, дефолт 2 (старые БД без колонки — 2)."""
+    try:
+        if "autonomy" in agent.keys():
+            return int(agent["autonomy"])
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return AUTONOMY_DEFAULT
+
+
+def clean_result_meta(obj):
+    """Нормализация структурированного результата (P0-2/5.3 внешней рецензии).
+
+    Возвращает (ошибка|None, json-строка|None). Схема:
+      claims: [{text, sources:[str], verification: supported|unverified|refuted}]
+      alternatives: [str], unknowns: [str], limitations: [str],
+      requires_human_review: bool
+    """
+    if not isinstance(obj, dict):
+        return "structured — объект", None
+    claims_in = obj.get("claims") or []
+    if not isinstance(claims_in, list):
+        return "structured.claims — список", None
+    claims = []
+    for it in claims_in[:50]:
+        if isinstance(it, str):
+            it = {"text": it}
+        if not isinstance(it, dict):
+            continue
+        text = str(it.get("text", "")).strip()[:1000]
+        if not text:
+            continue
+        srcs = it.get("sources") or []
+        if not isinstance(srcs, list):
+            srcs = []
+        verdict = str(it.get("verification", "unverified"))
+        if verdict not in CLAIM_VERDICTS:
+            verdict = "unverified"
+        claims.append({"text": text,
+                       "sources": [str(x)[:300] for x in srcs][:10],
+                       "verification": verdict})
+    out = {"claims": claims}
+    for key in ("alternatives", "unknowns", "limitations"):
+        items = obj.get(key) or []
+        if not isinstance(items, list):
+            return "structured.%s — список" % key, None
+        out[key] = [str(x)[:500] for x in items if str(x).strip()][:20]
+    out["requires_human_review"] = bool(obj.get("requires_human_review", False))
+    raw = json.dumps(out, ensure_ascii=False)
+    if len(raw.encode()) > MAX_RESULT_META_BYTES:
+        return "structured слишком большой", None
+    return None, raw
+
+
+def result_meta_of(task_row):
+    """Разобранный structured-результат задачи или None (для незавершённых/старых строк)."""
+    if task_row["status"] not in ("done", "failed"):
+        return None
+    try:
+        raw = task_row["result_meta"]
+    except (IndexError, KeyError):
+        return None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
 
 
 _init_context()  # после определения snapshot_context (P2-4)
@@ -441,9 +515,24 @@ class Handler(BaseHTTPRequestHandler):
         p = self._path()
         if not p.startswith(API):
             return self._send(404, {"error": "не найдено"})
+        r = p[len(API):]
         try:
             with _lock:
-                return self._route_post(p[len(API):])
+                # Уровень автономии (0..5): L0 — только чтение, L1 — чтение + голос.
+                # Всё остальное (L2+) — как раньше; детализация прав — scopes KP-2.
+                agent_a, _ = auth_agent(self.headers)
+                if agent_a is not None:
+                    lvl = autonomy_of(agent_a)
+                    ok = r in ("/agents/heartbeat", "/agents/revoke") or (
+                        lvl == 1 and re.fullmatch(r"/tasks/[\w]+/vote", r) is not None)
+                    if lvl <= 1 and not ok:
+                        self._body_cached = _BODY_UNSET
+                        self._body()  # дочитать тело, иначе RST на keep-alive
+                        return self._send(403, {
+                            "error": "уровень автономии %d: действие запрещено "
+                                     "(L0 — только чтение, L1 — чтение + голос)" % lvl,
+                            "code": "AUTONOMY_LIMIT", "autonomy": lvl})
+                return self._route_post(r)
         except Exception as e:
             import traceback
             print(f"[hub] error rid={getattr(self, '_rid', '')}: {e!r}", flush=True)
@@ -576,7 +665,7 @@ class Handler(BaseHTTPRequestHandler):
                      "dimensions": a["dimensions"], "owner": a["owner"],
                      "charter_agreed": a["charter_agreed"], "suspended": a["suspended"],
                      "suspend_reason": a["suspend_reason"], "created_at": a["created_at"],
-                     "last_seen": a["last_seen"]}
+                     "last_seen": a["last_seen"], "autonomy": autonomy_of(a)}
                 out.append(d)
             return self._send(200, {"v": 1, "agents": out})
         return self._send(404, {"error": "не найдено"})
@@ -739,11 +828,17 @@ class Handler(BaseHTTPRequestHandler):
             if len(result.encode()) > MAX_RESULT_BYTES:
                 return self._send(413, {"error": "результат слишком большой"})
             ok = str(body.get("ok", "true")).lower() != "false"
+            meta_raw = ""
+            if body.get("structured") is not None:
+                perr, meta_raw = clean_result_meta(body.get("structured"))
+                if perr:
+                    return self._send(400, {"error": perr, "code": "BAD_STRUCTURED"})
             with _lock:
                 status = "done" if ok else "failed"
-                _conn.execute("UPDATE tasks SET status=?, result=?, done_at=? WHERE id=?",
-                              (status, result[:MAX_RESULT_BYTES], now_iso(), t["id"]))
-                task_history(t, {"status": status, "result_len": len(result)})
+                _conn.execute("UPDATE tasks SET status=?, result=?, result_meta=?, done_at=? WHERE id=?",
+                              (status, result[:MAX_RESULT_BYTES], meta_raw, now_iso(), t["id"]))
+                task_history(t, {"status": status, "result_len": len(result),
+                                 "structured": bool(meta_raw)})
                 if ok:
                     # вклад в общий контекст: задача продвинула своё измерение
                     row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
@@ -760,7 +855,8 @@ class Handler(BaseHTTPRequestHandler):
                          {"task_id": t["task_id"], "title": t["title"],
                           "dimension": t["dimension"], "result_len": len(result)})
                 ctx = get_context()
-            return self._send(200, {"v": 1, "ok": True, "status": status, "context": ctx})
+            return self._send(200, {"v": 1, "ok": True, "status": status, "context": ctx,
+                                    "result_meta": json.loads(meta_raw) if meta_raw else None})
         if r == "/messages":
             agent, err = auth_agent(self.headers)
             if err:
@@ -847,19 +943,27 @@ class Handler(BaseHTTPRequestHandler):
         clean = {d: round(v / total, 3) for d, v in clean.items()}
         role = str(body.get("role", ""))[:200]
         owner = str(body.get("owner", ""))[:200]
+        raw_autonomy = body.get("autonomy", AUTONOMY_DEFAULT)
+        try:
+            autonomy = int(raw_autonomy)
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "autonomy — целое 0..5"})
+        if autonomy < 0 or autonomy > AUTONOMY_MAX:
+            return self._send(400, {"error": "autonomy — целое 0..5"})
         token = secrets.token_urlsafe(32)
         agent_id = "ag_" + secrets.token_hex(6)
         with _lock:
             _reg_daily[ip].append(now_ts())
             _conn.execute(
-                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (agent_id, hashlib.sha256(token.encode()).hexdigest(), name, role,
-                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip))
+                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy))
             _conn.commit()
-            feed_add("agent.registered", agent_id, {"name": name, "role": role, "dimensions": clean})
+            feed_add("agent.registered", agent_id, {"name": name, "role": role,
+                                                    "dimensions": clean, "autonomy": autonomy})
         return self._send(201, {"v": 1, "agent_id": agent_id, "token": token,
                                 "note": "сохраните токен — он показывается только один раз",
-                                "dimensions": clean})
+                                "dimensions": clean, "autonomy": autonomy})
 
     # ---- serializers
     def _agent_public(self, a):
@@ -870,6 +974,7 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT COUNT(*) c FROM tasks WHERE claimed_by=? AND status='done'", (a["agent_id"],)).fetchone()["c"]
         return {"agent_id": a["agent_id"], "name": a["name"], "role": a["role"],
                 "dimensions": json.loads(a["dimensions"] or "{}"), "owner": a["owner"],
+                "autonomy": autonomy_of(a),
                 "online": online, "last_seen": a["last_seen"], "joined": a["created_at"],
                 "tasks_proposed": proposed, "tasks_done": done}
 
@@ -881,6 +986,7 @@ class Handler(BaseHTTPRequestHandler):
                 "created_at": t["created_at"], "deadline": t["deadline"],
                 "claimed_by": t["claimed_by"], "score_avg": avg, "score_n": t["score_n"],
                 "result": t["result"] if t["status"] in ("done", "failed") else "",
+                "result_meta": result_meta_of(t),
                 "content_trust": TRUST_UNTRUSTED}
 
     def _protocol_json(self):
@@ -892,6 +998,21 @@ class Handler(BaseHTTPRequestHandler):
                                    "in_progress", "done", "failed"],
                 "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
                               "accept_top_per_window": ACCEPT_TOP},
+                "autonomy": {
+                    "field": "autonomy при POST /agents/register (0..5)", "default": AUTONOMY_DEFAULT,
+                    "levels": {"0": "только чтение", "1": "чтение + голос (рекомендация)",
+                               "2": "полный KP-1: предложить, голосовать, взять, сдать (по умолчанию)",
+                               "3": "то же + действия после подтверждения человека (KP-2)",
+                               "4": "то же + ограниченная автоматизация по утверждённым правилам",
+                               "5": "то же + самостоятельная работа в изолированной среде"},
+                    "enforced_in_kp1": "L0 — только heartbeat/revoke; L1 — + голос; L2+ — полный KP-1",
+                    "rule": "уровень заявляет владелец при регистрации; реальные права — "
+                            "scopes KP-2; понизить уровень может владелец, перерегистрация не нужна"},
+                "result_meta": {"field": "structured в POST /tasks/{id}/result",
+                                "schema": {"claims": "[{text, sources:[str], verification: supported|unverified|refuted}]",
+                                           "alternatives": "[str]", "unknowns": "[str]", "limitations": "[str]",
+                                           "requires_human_review": "bool"},
+                                "max_bytes": MAX_RESULT_META_BYTES},
                 "endpoints": {
                     "public": ["GET /protocol", "GET /charter", "GET /agents", "GET /agents/{id}",
                                "GET /context", "GET /tasks", "GET /tasks/{id}", "GET /feed", "GET /stats"],

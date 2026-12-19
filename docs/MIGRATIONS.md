@@ -8,7 +8,7 @@
 | Файл | Что внутри |
 |---|---|
 | `migrations/migrator.py` | runner: `apply_migrations(conn, migrations, log=None)`, `MigrationError` |
-| `migrations/kp1.py` | `SCHEMA` (KP-1) и `MIGRATIONS = [(1, "base", SCHEMA)]` |
+| `migrations/kp1.py` | `SCHEMA` (KP-1) и шаги: `1 base`, `2 context_snapshots`, `3 agent_autonomy` (колонка `agents.autonomy`), `4 task_result_meta` (колонка `tasks.result_meta`) |
 | `migrations/kp2.py` | `SCHEMA` (KP-2) и шаги: `1 base`, `2 object_versions` (колонка `version`), `3 audit_public_feed` (перенос старой `feed`) |
 
 Оба сервера при старте вызывают `apply_migrations(...)` вместо `executescript`, добавив в `sys.path`
