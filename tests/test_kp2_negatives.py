@@ -154,7 +154,7 @@ def main():
 
         ia = mk(ta, "proposal", "Pub A")
         ib = mk(tb, "offer", "Pub B")
-        ic = mk(tc, "offer", "Pub C")
+        mk(tc, "offer", "Pub C")
 
         # ---- 4. match / negotiation negatives
         st, r = http("POST", KP2 + "/api/v2/matches", {"intents": [ia, ib], "kind": "need_offer", "score": 0.5}, token=tc)

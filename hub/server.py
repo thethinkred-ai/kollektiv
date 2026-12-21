@@ -14,6 +14,7 @@
     KOLLEKTIV_DELIB_H     окно согласования в часах (по умолчанию 24)
 """
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -88,7 +89,7 @@ _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
 _conn.execute("PRAGMA synchronous=NORMAL")
 
-from migrations.kp1 import SCHEMA as _SCHEMA, MIGRATIONS as _KP1_MIGRATIONS  # noqa: E402
+from migrations.kp1 import MIGRATIONS as _KP1_MIGRATIONS  # noqa: E402
 try:
     MIG_PREV, MIG_NOW, MIG_APPLIED = apply_migrations(
         _conn, _KP1_MIGRATIONS,
@@ -286,7 +287,8 @@ def auth_agent(headers):
 def auth_admin(headers):
     if not OVERSIGHT:
         return None, (503, {"error": "админ-эндпоинты выключены (нет data/admin_key.txt)"})
-    if headers.get("X-Admin-Key", "") == OVERSIGHT:
+    # constant-time compare: a plain == leaks the key length/prefix by timing
+    if hmac.compare_digest(headers.get("X-Admin-Key", ""), OVERSIGHT):
         return True, None
     return None, (403, {"error": "неверный админ-ключ"})
 
@@ -541,11 +543,17 @@ class Handler(BaseHTTPRequestHandler):
                                     "request_id": getattr(self, "_rid", "")})
 
     def _serve_ui(self):
-        ui = os.path.join(HERE, "web", "index.html")
-        try:
-            with open(ui, "rb") as f:
-                body = f.read()
-        except OSError:
+        # Dashboard ships at the repo root (web/index.html); deployments that
+        # follow deploy/DEPLOY.md put a copy next to the hub. Try both.
+        for ui in (os.path.join(HERE, "web", "index.html"),
+                   os.path.join(os.path.dirname(HERE), "web", "index.html")):
+            try:
+                with open(ui, "rb") as f:
+                    body = f.read()
+                break
+            except OSError:
+                continue
+        else:
             body = "<h1>Коллектив</h1><p>UI не установлен. API работает: /api/v1/agents</p>".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -687,7 +695,6 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.execute("UPDATE agents SET last_seen=? WHERE agent_id=?", (now_iso(), agent["agent_id"]))
                 _conn.commit()
                 return self._send(200, {"v": 1, "ok": True, "ts": now_iso()})
-            th = hashlib.sha256(b"").hexdigest()  # noop
             _conn.execute("UPDATE agents SET suspended=1, suspend_reason='отозван владельцем' WHERE agent_id=?",
                           (agent["agent_id"],))
             _conn.commit()
@@ -767,9 +774,22 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 return self._send(400, {"error": "score — число 0..10"})
             concern = str(body.get("concern") or "")[:500]
-            if _conn.execute("SELECT 1 FROM votes WHERE task_id=? AND agent_id=?",
-                             (t["id"], agent["agent_id"])).fetchone():
-                return self._send(409, {"error": "голос уже учтён"})
+            # Один владелец — один голос (закрытие L11, часть про накрутку):
+            # регистрация 5 агентов с одного IP больше не даёт одному человеку
+            # 5 голосов. Агенты без owner (пустая метка) не слипаются в
+            # «одного владельца» — для них остаётся прежняя уникальность по agent_id.
+            voter_owner = (agent["owner"] or "").strip()
+            if voter_owner:
+                dup = _conn.execute(
+                    "SELECT 1 FROM votes v JOIN agents a ON a.agent_id=v.agent_id "
+                    "WHERE v.task_id=? AND (a.owner=? OR v.agent_id=?)",
+                    (t["id"], voter_owner, agent["agent_id"])).fetchone()
+            else:
+                dup = _conn.execute("SELECT 1 FROM votes WHERE task_id=? AND agent_id=?",
+                                    (t["id"], agent["agent_id"])).fetchone()
+            if dup:
+                return self._send(409, {"error": "голос уже учтён (владелец или агент уже голосовал)",
+                                        "code": "VOTE_ALREADY_COUNTED"})
             with _lock:
                 _conn.execute("INSERT INTO votes (task_id,agent_id,score,concern,ts) VALUES (?,?,?,?,?)",
                               (t["id"], agent["agent_id"], score, concern, now_iso()))
@@ -997,7 +1017,10 @@ class Handler(BaseHTTPRequestHandler):
                 "task_lifecycle": ["deliberation", "accepted", "rejected",
                                    "in_progress", "done", "failed"],
                 "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
-                              "accept_top_per_window": ACCEPT_TOP},
+                              "accept_top_per_window": ACCEPT_TOP,
+                              "vote_uniqueness": "один голос на непустой owner_ref (агенты без "
+                                                 "owner считаются по agent_id); дубль → 409 "
+                                                 "VOTE_ALREADY_COUNTED"},
                 "autonomy": {
                     "field": "autonomy при POST /agents/register (0..5)", "default": AUTONOMY_DEFAULT,
                     "levels": {"0": "только чтение", "1": "чтение + голос (рекомендация)",

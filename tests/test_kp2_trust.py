@@ -84,7 +84,7 @@ def main():
             "name": "trust-A", "role": "test", "owner": "test",
             "dimensions": {"theory": 0.5, "technology": 0.5}, "charter_agreed": True})
         assert st == 201, (st, ra)
-        ta, ag_a = ra["token"], ra["agent_id"]
+        ta = ra["token"]
 
         env2 = dict(os.environ, KOLLEKTIV_KP2_PORT=str(KP2_PORT), KOLLEKTIV_KP2_DB=kp2_db,
                     KOLLEKTIV_HUB_DB=hub_db, KOLLEKTIV_KP2_APPROVAL_H="72", PYTHONIOENCODING="utf-8")

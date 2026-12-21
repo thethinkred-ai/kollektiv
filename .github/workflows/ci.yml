@@ -1,7 +1,7 @@
 name: ci
 
 on:
-  push:
+  push
   pull_request:
 
 jobs:
@@ -21,121 +21,27 @@ jobs:
             migrations/migrator.py migrations/kp1.py migrations/kp2.py \
             scripts/experiment.py scripts/rollout.py
 
-      - name: Migrations (P1-7)
-        run: python tests/test_migrations.py
+      - name: Lint (ruff: pyflakes/bugbear/warnings)
+        run: |
+          pip install ruff==0.8.4
+          ruff check .
 
-      - name: KP-1 integrity tests (P0-1 claim race, P0-2 result ownership)
-        run: python tests/test_kp1_integrity.py
-
-      - name: KP-1 hardening (P1-8)
-        run: python tests/test_kp1_hardening.py
-
-      - name: KP-1 context history (P2-4)
-        run: python tests/test_kp1_context_history.py
-
-      - name: KP-1 vote average after close (P0)
-        run: python tests/test_kp1_vote_avg.py
-
-      - name: KP-1 autonomy level (0..5)
-        run: python tests/test_kp1_autonomy.py
-
-      - name: KP-1 structured result (result_meta)
-        run: python tests/test_kp1_result_meta.py
-
-      - name: KP-2 rate limit (P1-9)
-        run: python tests/test_kp2_ratelimit.py
-
-      - name: Protocol fields (P1-10)
-        run: python tests/test_protocol_fields.py
-
-      - name: KP-2 context packet (P2-1)
-        run: python tests/test_kp2_context.py
-
-      - name: KP-2 circle visibility (P2-2)
-        run: python tests/test_kp2_circles.py
-
-      - name: KP-2 state axes (P2-3)
-        run: python tests/test_kp2_state_axes.py
-
-      - name: KP-2 verification/evaluation (P2-5)
-        run: python tests/test_kp2_verification.py
-
-      - name: KP-2 retention/forget (P2-7)
-        run: python tests/test_kp2_retention.py
-
-      - name: KP-2 facet matching (P3-2)
-        run: python tests/test_kp2_facets.py
-
-      - name: KP-2 declared topology (P3-1)
-        run: python tests/test_kp2_topology.py
-
-      - name: KP-2 WorkProcess + transfer (P3-3)
-        run: python tests/test_kp2_process.py
-
-      - name: KP-2 conflict escalation (P3-4)
-        run: python tests/test_kp2_conflict.py
-
-      - name: KP-2 ImprovementProposal (P4-1)
-        run: python tests/test_kp2_improvements.py
-
-      - name: Experiment runner (P4-2)
-        run: python tests/test_experiment.py
-
-      - name: Rollout/rollback/monitor (P4-3)
-        run: python tests/test_rollout.py
-
-      - name: KP-2 beta allowlist
-        run: python tests/test_kp2_beta.py
-
-      - name: KP-2 beta request-access
-        run: python tests/test_kp2_beta_request.py
-
-      - name: KP-2 autonomy level (L0/L1 read-only)
-        run: python tests/test_kp2_autonomy.py
-
-      - name: KP-2 SDK v2
-        run: python tests/test_kp2_sdk.py
-
-      - name: KP-2 scopes (P0-3)
-        run: python tests/test_kp2_scopes.py
-
-      - name: KP-2 idempotency (P0-5)
-        run: python tests/test_kp2_idempotency.py
-
-      - name: KP-2 trust labels (P0-4)
-        run: python tests/test_kp2_trust.py
-
-      - name: KP-2 logging (P1-1)
-        run: python tests/test_kp2_logging.py
-
-      - name: KP-2 healthz/metrics (P1-2)
-        run: python tests/test_kp2_metrics.py
-
-      - name: KP-2 outbox/inbox (P1-3)
-        run: python tests/test_kp2_outbox.py
-
-      - name: KP-2 audit/public feed (P1-4)
-        run: python tests/test_kp2_audit.py
-
-      - name: KP-2 versioning (P1-5)
-        run: python tests/test_kp2_versions.py
-
-      - name: KP-2 negative scenarios (P1-6)
-        run: python tests/test_kp2_negatives.py
-
-      - name: Scenarios S1..S5 + coordination metrics (P2-6)
-        run: python tests/test_scenarios.py
+      - name: Full test suite (migrations, KP-1, KP-2, scenarios)
+        run: python tests/run_all.py
 
       - name: KP-2 e2e
         run: python kp2/test_mvp.py
 
-      - name: Hub smoke test
+      - name: Hub smoke test (dashboard + API + SDK)
         run: |
           mkdir -p /tmp/kollektiv
           KOLLEKTIV_PORT=3099 KOLLEKTIV_DB=/tmp/kollektiv/hub.db python hub/server.py &
           sleep 2
           curl -fsS http://127.0.0.1:3099/api/v1/stats
           echo
+          # the dashboard must be served straight from the repo checkout, not
+          # only from a deploy that copied web/ next to the hub (F1 regression)
+          curl -fsS http://127.0.0.1:3099/ | grep -q "Коллектив" && echo "dashboard: ok"
           curl -fsS http://127.0.0.1:3099/api/v1/protocol | head -c 120
           echo
           cd client && python -c "import kollektiv_client as k; print('sdk:', getattr(k, '__version__', 'ok'))"

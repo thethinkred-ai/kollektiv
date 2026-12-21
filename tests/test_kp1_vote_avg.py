@@ -86,7 +86,7 @@ def main():
 
         # repair_score_sums(): историческая строка, где в score_sum записано среднее
         tid = "tk_broken01"
-        tid_row = add_task(srv, tid, [8.0, 6.0])
+        add_task(srv, tid, [8.0, 6.0])
         srv.close_deliberations()
         srv._conn.execute("UPDATE tasks SET score_sum=7.0, score_n=2 WHERE task_id=?", (tid,))
         srv._conn.commit()

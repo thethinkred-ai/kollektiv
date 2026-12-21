@@ -9,7 +9,6 @@
     (защита от отката кода на старую схему);
   * повторный запуск — no-op.
 """
-import sqlite3
 from datetime import datetime, timezone
 
 

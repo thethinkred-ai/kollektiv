@@ -14,6 +14,7 @@
 Не трогает KP-1: своя SQLite-БД, свой порт, свои таблицы. Токены берёт из БД KP-1.
 """
 import hashlib
+import hmac
 import json
 from collections import defaultdict, deque
 import os
@@ -262,7 +263,7 @@ _conn.row_factory = sqlite3.Row
 _conn.execute("PRAGMA journal_mode=WAL")
 _conn.execute("PRAGMA foreign_keys=ON")
 
-from migrations.kp2 import SCHEMA, MIGRATIONS as _KP2_MIGRATIONS  # noqa: E402
+from migrations.kp2 import MIGRATIONS as _KP2_MIGRATIONS  # noqa: E402
 try:
     MIG_PREV, MIG_NOW, MIG_APPLIED = apply_migrations(
         _conn, _KP2_MIGRATIONS,
@@ -1077,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
         if route in ("/healthz", "/protocol", "/request-access"):
             return False
         k = self.headers.get("X-Admin-Key", "")
-        if k and KP2_ADMIN_KEY and k == KP2_ADMIN_KEY:
+        if k and KP2_ADMIN_KEY and hmac.compare_digest(k, KP2_ADMIN_KEY):
             return False
         try:
             ag = self._agent()
@@ -1095,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
         if not KP2_ADMIN_KEY:
             self._err(503, "ADMIN_DISABLED", "админ-эндпоинты выключены (KOLLEKTIV_KP2_ADMIN_KEY не задан)")
             return True
-        if k != KP2_ADMIN_KEY:
+        if not hmac.compare_digest(k, KP2_ADMIN_KEY):
             self._err(401 if not k else 403, "ADMIN_REQUIRED" if not k else "BAD_ADMIN_KEY",
                       "нужен X-Admin-Key" if not k else "неверный админ-ключ")
             return True
@@ -1188,12 +1189,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._begin_request()
+        # Тело вычитывается ДО ответов-гейтов (429/403): непрочитанное тело
+        # при закрытии соединения даёт TCP RST, и клиент может не успеть
+        # прочитать ответ (тот же фикс, что в hub/server.py). _body() кэширует
+        # и возвращает {} на битый JSON — обработчики сами ответят 400.
+        self._body()
         if self._rate_gate():
             return
         if self._beta_gate():
             return
         try:
-            self._body()  # всегда вычитываем тело (keep-alive)
             p = self._path()
             if not p.startswith(API):
                 return self._send(404, {"error": "not found"})

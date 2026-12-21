@@ -1,0 +1,11 @@
+[tool.ruff]
+line-length = 110
+target-version = "py38"
+
+[tool.ruff.lint]
+# Bug-finding rules only, no style war:
+# E702 - semicolon one-liners are the project's deliberate style;
+# I001 - import reordering would break sys.path.insert-before-migrations
+#        in both servers; UP031/E501 left out entirely (%-fmt, long lines).
+select = ["E4", "E7", "E9", "F", "W", "B"]
+ignore = ["E501", "E702", "E741", "I001"]

@@ -68,7 +68,7 @@ def main():
 
         def reg(name, autonomy=None):
             body = {"name": name, "role": "test", "dimensions": {"theory": 0.5, "outreach": 0.5},
-                    "owner": "t.me/test", "charter_agreed": True}
+                    "owner": "t.me/" + name, "charter_agreed": True}
             if autonomy is not None:
                 body["autonomy"] = autonomy
             return http("POST", B + "/api/v1/agents/register", body)
