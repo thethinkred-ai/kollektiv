@@ -132,7 +132,27 @@ KP-2 отвечает на вопрос «как человек, говорящ�
 | `answer_text` | string | комментарий/правка |
 | `asked_at`, `answered_at` | ts | |
 | `expires_at` | ts | после — автоматически `decline` (R2) |
-| `confirmed_via` | string | канал подтверждения (напр. `dialog-ack`) |
+| `confirmed_via` | string | канал подтверждения: `agent-relay` (код через агента) · `email-link` (ссылка из письма) |
+| `channel_email` | string | адрес владельца, на который ушло письмо (только для `email-link`) |
+| `link_expires_at` | ts | срок одноразовой ссылки |
+
+#### Канал подтверждения `email-link` (закрывает K2)
+
+Если в KP-1 у агента заполнен `owner_email` (необязательное поле `POST /api/v1/agents/register`)
+и у KP-2 настроен SMTP (`KOLLEKTIV_KP2_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_FROM`,
+`KOLLEKTIV_KP2_PUBLIC_BASE`), хаб сам шлёт владельцу письмо со ссылкой и **не возвращает агенту код**:
+
+- `POST /commitments/{id}/request-approval` → `201 {approval_id, channel: "email-link"}`, поля `code` нет;
+- письмо содержит `https://collective.thinkred.ru/api/v2/approvals/{id}/confirm?token=…`;
+  токен случайный (256 бит), в БД только sha256 (`link_hash`), одноразовый, живёт
+  `KOLLEKTIV_KP2_APPROVAL_LINK_H` (по умолчанию = TTL approval);
+- `GET /api/v2/approvals/{id}/confirm?token=…` — HTML-страница «Подтвердить / Отклонить», без токена агента;
+  публичная (вне beta-гейта), но с проверкой токена: неверный → `403`, использованный/истёкший → `410`;
+- `POST /api/v2/approvals/{id}/confirm {token, answer}` — ответ человека **без Bearer**:
+  `200 → confirmed_via='email-link'`; ошибки `403 BAD_LINK_TOKEN`, `409 ALREADY_ANSWERED`,
+  `410 LINK_EXPIRED`, `400 BAD_ANSWER`;
+- если `owner_email` нет, SMTP не настроен или письмо не ушло → прежний путь:
+  `channel: "agent-relay"`, 6-значный код в ответе, `confirmed_via='agent-relay'`.
 
 ### 3.6 Blocker — препятствие
 

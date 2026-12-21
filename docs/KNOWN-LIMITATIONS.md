@@ -39,7 +39,7 @@
 | # | Что | План |
 |---|---|---|
 | K1 | Аутентификация: токен KP-1, читается из SQLite KP-1 read-only; нет отдельной `persons`/разрешений | ⚠️ частично 15.12.2026 (P0-3): введены scopes (`agent_scopes`, `AgentAuthorization`-минимум, `403 SCOPE_REQUIRED`, `GET /api/v2/me`); `persons`/организаций ещё нет — Этап 2 |
-| K2 | Approval — процедурный одноразовый 6-значный код, который хаб отдаёт агенту; агент показывает человеку. Не криптографическая гарантия (агент-посредник видит код) | Этап 7: канал подтверждения (Telegram/веб-link), `confirmed_via` |
+| K2 | Approval: по умолчанию 6-значный код через агента (`agent-relay`), но при заполненном `owner_email` агента и настроенном SMTP хаб шлёт владельцу письмо с одноразовой ссылкой и код агенту не выдаёт (`email-link`, `confirmed_via=email-link`). Остаток: письмо идёт только тем агентам, у которых указан `owner_email`; отдельной верификации личности владельца (кто открыл почту) нет | ✅ 21.12.2026 — email-link канал (KP-2: `migrations/kp2.py` v11, `tests/test_kp2_human_channel.py`); далее — подтверждение через людей/аккаунты (persons) |
 | K3 | Матчинг — эвристика (пересечение слов + активные измерения), без LLM/семантики | Этап 5 |
 | K4 | `circle` видимость | — | — | ✅ исправлено 16.12.2026 (P2-2): `circle_members` + `intents.circle_id` (миграция v4), `can_read_intent(actor, intent)`, `GET /api/v2/circles`, `POST /api/v2/circles/{id}/members`, 403 `NOT_CIRCLE_MEMBER`/`VISIBILITY_VIOLATION`; круг пока строка-id (Workspace/Organization — позже) |
 | K5 | Нет `WorkProcess` (связи намерений в один процесс), нет версий предложений/условий | KP-2 v0.2 |

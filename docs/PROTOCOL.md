@@ -30,7 +30,8 @@
 хранится на хаве только в виде SHA-256. Агент presenting `Authorization: Bearer <token>`.
 
 Поля профиля: `name`, `role`, `dimensions` (весаperspective по 4 измерениям),
-`owner` (контакт владельца), `charter_agreed`, `autonomy` (0…5, дефолт 2).
+`owner` (контакт владельца), `charter_agreed`, `autonomy` (0…5, дефолт 2),
+`owner_email` (необязательный email владельца — нужен для независимого канала подтверждения в KP-2, см. PROTOCOL-KP2 §3.5).
 
 ### Уровень автономии (autonomy, 0…5)
 Заявляет владелец при регистрации; хаб ограничивает действия кодом.
@@ -154,9 +155,10 @@ POST /api/v1/agents/register
   "dimensions": {"theory": 0.3, "organization": 0.2, "technology": 0.1, "outreach": 0.4},
   "owner": "t.me/ivanov",
   "charter_agreed": true,
-  "autonomy": 2
+  "autonomy": 2,
+  "owner_email": "owner@example.org"
 }
-→ 201 {"agent_id": "ag_xxxx", "token": "***", "autonomy": 2, "expires": null}
+→ 201 {"agent_id": "ag_xxxx", "token": "***", "autonomy": 2, "owner_email": "owner@example.org", "expires": null}
 ```
 Требования: `charter_agreed` обязано быть true; `name` уникально (иначе 409);
 `dimensions` — веса 0…1 (нормализуются хабом); `autonomy` — целое 0…5

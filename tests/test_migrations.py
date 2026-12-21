@@ -83,20 +83,20 @@ def main():
     # ---------- unit: in-memory
     c = sqlite3.connect(":memory:")
     prev, now, applied = apply_migrations(c, kp1.MIGRATIONS)
-    check("kp1: пустая БД -> применены v1..v4", prev == 0 and now == 4 and applied == [1, 2, 3, 4], f"{prev} {now} {applied}")
+    check("kp1: пустая БД -> применены v1..v5", prev == 0 and now == 5 and applied == [1, 2, 3, 4, 5], f"{prev} {now} {applied}")
     t = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
     check("kp1: таблицы созданы (agents, tasks)", "agents" in t and "tasks" in t, str(t)[:200])
     prev, now, applied = apply_migrations(c, kp1.MIGRATIONS)
-    check("kp1: повторный запуск -> no-op", applied == [] and now == 4, f"{prev} {now} {applied}")
+    check("kp1: повторный запуск -> no-op", applied == [] and now == 5, f"{prev} {now} {applied}")
     c.close()
 
     c = sqlite3.connect(":memory:")
     prev, now, applied = apply_migrations(c, kp2.MIGRATIONS)
-    check("kp2: пустая БД -> применены v1..v10", now == 10 and applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], f"{applied}")
+    check("kp2: пустая БД -> применены v1..v11", now == 11 and applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], f"{applied}")
     cols = [r[1] for r in c.execute("PRAGMA table_info(intents)").fetchall()]
     check("kp2: intents.version есть", "version" in cols, str(cols))
     prev, now, applied = apply_migrations(c, kp2.MIGRATIONS)
-    check("kp2: повторный запуск -> no-op", applied == [] and now == 10, f"{applied}")
+    check("kp2: повторный запуск -> no-op", applied == [] and now == 11, f"{applied}")
     c.close()
 
     # future version -> error
@@ -127,7 +127,7 @@ def main():
     n_aud = c.execute("SELECT COUNT(*) FROM audit_event").fetchone()[0]
     refs = " ".join(r[0] for r in c.execute("SELECT refs FROM public_feed").fetchall())
     check("kp2 (старая БД): feed перенесён (2 события) и версии применены",
-          applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] and n_pub == 2 and n_aud == 2, f"{applied} pub={n_pub} aud={n_aud}")
+          applied == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] and n_pub == 2 and n_aud == 2, f"{applied} pub={n_pub} aud={n_aud}")
     check("kp2 (старая БД): public_feed без текстов (нет OLD-SECRET)", "OLD-SECRET" not in refs, refs[:160])
     c.close()
 
@@ -145,14 +145,14 @@ def main():
             print("hub did not start"); return 1
         st, _ = get(HUB + "/api/v1/stats")
         check("hub: старт на свежей БД", st == 200, str(st))
-        check("hub: schema_version = [1, 2, 3, 4]", versions(hub_db) == [1, 2, 3, 4], str(versions(hub_db)))
+        check("hub: schema_version = [1, 2, 3, 4, 5]", versions(hub_db) == [1, 2, 3, 4, 5], str(versions(hub_db)))
         procs[0].terminate(); procs[0].wait(timeout=5)
 
         env = dict(os.environ, KOLLEKTIV_PORT=str(HUB_PORT), KOLLEKTIV_DB=hub_db, PYTHONIOENCODING="utf-8")
         procs[0] = subprocess.Popen([sys.executable, HUB_SERVER], env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         check("hub: повторный старт (миграции no-op)", wait_port(HUB_PORT) and get(HUB + "/api/v1/stats")[0] == 200)
-        check("hub: schema_version не изменился", versions(hub_db) == [1, 2, 3, 4], str(versions(hub_db)))
+        check("hub: schema_version не изменился", versions(hub_db) == [1, 2, 3, 4, 5], str(versions(hub_db)))
         procs[0].terminate(); procs[0].wait(timeout=5)
 
         env2 = dict(os.environ, KOLLEKTIV_KP2_PORT=str(KP2_PORT), KOLLEKTIV_KP2_DB=kp2_db,
@@ -162,12 +162,12 @@ def main():
         if not wait_port(KP2_PORT):
             print("kp2 did not start"); return 1
         check("kp2: старт, /healthz ok", get(KP2 + "/api/v2/healthz")[0] == 200)
-        check("kp2: schema_version = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], str(versions(kp2_db)))
+        check("kp2: schema_version = [1..11]", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], str(versions(kp2_db)))
         procs[1].terminate(); procs[1].wait(timeout=5)
         procs[1] = subprocess.Popen([sys.executable, KP2_SERVER], env=env2,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         check("kp2: повторный старт (no-op)", wait_port(KP2_PORT) and get(KP2 + "/api/v2/healthz")[0] == 200)
-        check("kp2: schema_version не изменился", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], str(versions(kp2_db)))
+        check("kp2: schema_version не изменился", versions(kp2_db) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], str(versions(kp2_db)))
         procs[1].terminate(); procs[1].wait(timeout=5)
 
         # future version -> refuse to start

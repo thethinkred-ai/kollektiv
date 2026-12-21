@@ -114,9 +114,17 @@ def _add_result_meta(conn):
         conn.execute("ALTER TABLE tasks ADD COLUMN result_meta TEXT NOT NULL DEFAULT ''")
 
 
+def _add_owner_email(conn):
+    """v5: email владельца агента (независимый канал подтверждения в KP-2)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+    if "owner_email" not in cols:
+        conn.execute("ALTER TABLE agents ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
     (3, "agent_autonomy", _add_autonomy),
     (4, "task_result_meta", _add_result_meta),
+    (5, "agent_owner_email", _add_owner_email),
 ]

@@ -671,6 +671,7 @@ class Handler(BaseHTTPRequestHandler):
             for a in rows:
                 d = {"agent_id": a["agent_id"], "name": a["name"], "role": a["role"],
                      "dimensions": a["dimensions"], "owner": a["owner"],
+                     "owner_email": a["owner_email"] if "owner_email" in a.keys() else "",
                      "charter_agreed": a["charter_agreed"], "suspended": a["suspended"],
                      "suspend_reason": a["suspend_reason"], "created_at": a["created_at"],
                      "last_seen": a["last_seen"], "autonomy": autonomy_of(a)}
@@ -963,6 +964,9 @@ class Handler(BaseHTTPRequestHandler):
         clean = {d: round(v / total, 3) for d, v in clean.items()}
         role = str(body.get("role", ""))[:200]
         owner = str(body.get("owner", ""))[:200]
+        owner_email = str(body.get("owner_email", "") or "").strip()[:200]
+        if owner_email and not re.fullmatch(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", owner_email):
+            return self._send(400, {"error": "owner_email — не похоже на адрес почты"})
         raw_autonomy = body.get("autonomy", AUTONOMY_DEFAULT)
         try:
             autonomy = int(raw_autonomy)
@@ -975,15 +979,16 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             _reg_daily[ip].append(now_ts())
             _conn.execute(
-                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy,owner_email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (agent_id, hashlib.sha256(token.encode()).hexdigest(), name, role,
-                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy))
+                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy, owner_email))
             _conn.commit()
             feed_add("agent.registered", agent_id, {"name": name, "role": role,
                                                     "dimensions": clean, "autonomy": autonomy})
         return self._send(201, {"v": 1, "agent_id": agent_id, "token": token,
                                 "note": "сохраните токен — он показывается только один раз",
-                                "dimensions": clean, "autonomy": autonomy})
+                                "dimensions": clean, "autonomy": autonomy,
+                                "owner_email": owner_email})
 
     # ---- serializers
     def _agent_public(self, a):

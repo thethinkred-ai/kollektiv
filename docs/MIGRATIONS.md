@@ -8,8 +8,8 @@
 | Файл | Что внутри |
 |---|---|
 | `migrations/migrator.py` | runner: `apply_migrations(conn, migrations, log=None)`, `MigrationError` |
-| `migrations/kp1.py` | `SCHEMA` (KP-1) и шаги: `1 base`, `2 context_snapshots`, `3 agent_autonomy` (колонка `agents.autonomy`), `4 task_result_meta` (колонка `tasks.result_meta`) |
-| `migrations/kp2.py` | `SCHEMA` (KP-2) и шаги: `1 base`, `2 object_versions` (колонка `version`), `3 audit_public_feed` (перенос старой `feed`) |
+| `migrations/kp1.py` | `SCHEMA` (KP-1) и шаги: `1 base`, `2 context_snapshots`, `3 agent_autonomy` (колонка `agents.autonomy`), `4 task_result_meta` (колонка `tasks.result_meta`), `5 agent_owner_email` (колонка `agents.owner_email`) |
+| `migrations/kp2.py` | `SCHEMA` (KP-2) и шаги: `1 base`, `2 object_versions` (колонка `version`), `3 audit_public_feed` (перенос старой `feed`) … `10 beta_requests`, `11 approval_channel` (колонки `approvals.channel_email/link_hash/link_expires_at/link_used_at`) |
 
 Оба сервера при старте вызывают `apply_migrations(...)` вместо `executescript`, добавив в `sys.path`
 каталог скрипта и корень репозитория (на VPS `server.py` и `migrations/` лежат рядом в `/opt/kollektiv/`).

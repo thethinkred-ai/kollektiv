@@ -50,6 +50,7 @@ ORDER = [
     "test_kp2_state_axes.py",
     "test_kp2_topology.py",
     "test_kp2_trust.py",
+    "test_kp2_human_channel.py",
     "test_kp2_verification.py",
     "test_kp2_versions.py",
     "test_kp2_process.py",

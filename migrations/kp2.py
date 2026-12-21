@@ -416,6 +416,17 @@ def _add_beta_requests(conn):
         conn.execute(sql)
 
 
+def _add_approval_channel(conn):
+    """v11: канал подтверждения человека по ссылке из письма (K2)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+    for col, decl in (("channel_email", "TEXT NOT NULL DEFAULT ''"),
+                      ("link_hash", "TEXT NOT NULL DEFAULT ''"),
+                      ("link_expires_at", "TEXT NOT NULL DEFAULT ''"),
+                      ("link_used_at", "TEXT NOT NULL DEFAULT ''")):
+        if col not in cols:
+            conn.execute("ALTER TABLE approvals ADD COLUMN %s %s" % (col, decl))
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -427,4 +438,5 @@ MIGRATIONS = [
     (8, "work_processes", _add_processes),
     (9, "improvement_proposal", _add_improvements),
     (10, "beta_requests", _add_beta_requests),
+    (11, "approval_channel", _add_approval_channel),
 ]
