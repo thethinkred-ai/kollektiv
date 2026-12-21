@@ -21,6 +21,7 @@ import re
 import shutil
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -224,7 +225,20 @@ def main():
 
         # ---------- 3. агент не может подтвердить по-старому (нет кода)
         st, bad = http("POST", KP2 + "/api/v2/approvals/%s/answer" % aid, {"answer": "approve", "code": "000000"}, token=t1)
-        check("agent-relay-ответ без верного кода: 403 BAD_APPROVAL_CODE", st == 403 and bad.get("code") == "BAD_APPROVAL_CODE", (st, bad))
+        check("email-link: agent-relay approve -> 409 EMAIL_LINK_CHANNEL",
+              st == 409 and bad.get("code") == "EMAIL_LINK_CHANNEL", (st, bad))
+        st, bad = http("POST", KP2 + "/api/v2/approvals/%s/answer" % aid, {"answer": "decline"}, token=t1)
+        check("email-link: agent-relay decline без кода -> 409 EMAIL_LINK_CHANNEL (агент не решает за человека)",
+              st == 409 and bad.get("code") == "EMAIL_LINK_CHANNEL", (st, bad))
+        st, bad = http("POST", KP2 + "/api/v2/approvals/%s/answer" % aid, {"answer": "modify"}, token=t1)
+        check("email-link: agent-relay modify -> 409 EMAIL_LINK_CHANNEL",
+              st == 409 and bad.get("code") == "EMAIL_LINK_CHANNEL", (st, bad))
+        # code_hash в email-link канале стёрт: даже перебор 6 цифр невозможен
+        _c = sqlite3.connect(kp2_db)
+        _row = _c.execute("SELECT code_hash, link_hash FROM approvals WHERE approval_id=?", (aid,)).fetchone()
+        _c.close()
+        check("email-link: code_hash стёрт (кода не существует), link_hash на месте",
+              bool(_row) and _row[0] == "" and bool(_row[1]), _row)
 
         # ---------- 4. человек подтверждает по ссылке без токена агента
         st, conf = http("POST", KP2 + "/api/v2/approvals/%s/confirm" % aid, {"token": token, "answer": "approve"})

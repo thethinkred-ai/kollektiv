@@ -151,6 +151,9 @@ KP-2 отвечает на вопрос «как человек, говорящ�
 - `POST /api/v2/approvals/{id}/confirm {token, answer}` — ответ человека **без Bearer**:
   `200 → confirmed_via='email-link'`; ошибки `403 BAD_LINK_TOKEN`, `409 ALREADY_ANSWERED`,
   `410 LINK_EXPIRED`, `400 BAD_ANSWER`;
+- в канале `email-link` кода не существует: `code_hash` стирается; любой ответ агента
+  через `POST /approvals/{id}/answer` (approve, decline или modify) → `409 EMAIL_LINK_CHANNEL` —
+  агент не решает за человека ни в какую сторону;
 - если `owner_email` нет, SMTP не настроен или письмо не ушло → прежний путь:
   `channel: "agent-relay"`, 6-значный код в ответе, `confirmed_via='agent-relay'`.
 

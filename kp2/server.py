@@ -2814,6 +2814,10 @@ class Handler(BaseHTTPRequestHandler):
                 if _smtp_send(owner_email, "Kollektiv: подтвердите обязательство",
                               _approval_email_html(question, aid, token, ag["name"])):
                     channel = "email-link"
+                    # в email-link канале кода не существует: стираем code_hash,
+                    # чтобы agent-relay не мог подтвердить (даже перебором 6 цифр)
+                    _conn.execute("UPDATE approvals SET code_hash='' WHERE approval_id=?", (aid,))
+                    _conn.commit()
                 else:
                     _conn.execute("UPDATE approvals SET channel_email='', link_hash='', link_expires_at='' "
                                   "WHERE approval_id=?", (aid,))
@@ -2863,6 +2867,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "NOT_FOUND", "approval не найден")
             if a["answer"] is not None:
                 return self._err(409, "ALREADY_ANSWERED", "уже отвечено")
+            if a["link_hash"]:
+                # независимый канал: подтверждение ушло человеку по ссылке.
+                # Агент не решает за человека ни approve, ни decline, ни modify.
+                return self._err(409, "EMAIL_LINK_CHANNEL",
+                                 "подтверждение выдано человеку по ссылке из письма; ответ даёт только человек")
             b = self._body()
             if self._check_version(a):
                 return

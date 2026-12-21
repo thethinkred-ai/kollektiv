@@ -88,8 +88,18 @@ def run(*args, script=ROLLOUT):
     return p.returncode, out, p.stderr
 
 
+def _kp2_latest():
+    """Последняя версия схемы KP-2 из migrations/kp2.py (без хардкода 10/11/...)."""
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from migrations import kp2 as _kp2
+    return _kp2.MIGRATIONS[-1][0]
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="kp2_rollout_")
+    cur = _kp2_latest()
+    nxt = cur + 1
     hub_db = os.path.join(tmp, "hub.db")
     kp2_db = os.path.join(tmp, "kp2.db")
     backups = os.path.join(tmp, "backups")
@@ -132,35 +142,38 @@ def main():
         rc, out, err = run("backup", "--db", kp2_db, "--backups-dir", backups)
         bk = out.get("backup")
         check("backup: rc 0, файл бэкапа создан", rc == 0 and bk and os.path.isfile(bk), f"{rc} {out} {err[:200]}")
-        check("backup: source_unchanged, schema_version=11",
-              out.get("source_unchanged") is True and out.get("schema_version") == 11, str({k: out.get(k) for k in ('source_unchanged', 'schema_version')}))
+        check("backup: source_unchanged, schema_version=%d" % cur,
+              out.get("source_unchanged") is True and out.get("schema_version") == cur,
+              str({k: out.get(k) for k in ('source_unchanged', 'schema_version')}))
         check("backup: sha прод-БД не изменился", sha(kp2_db) == sha0, "")
 
         # 2. stage
         rc, stg, err = run("stage", "--db", kp2_db, "--work-db", work_db, "--migrate")
-        check("stage: rc 0, work-db создан, миграции no-op (scheme 11)",
-              rc == 0 and os.path.isfile(work_db) and stg.get("schema_version_before") == 11
-              and stg.get("schema_version_after") == 11 and stg.get("migrations_applied") == [], f"{rc} {str(stg)[:200]} {err[:120]}")
+        check("stage: rc 0, work-db создан, миграции no-op (scheme %d)" % cur,
+              rc == 0 and os.path.isfile(work_db) and stg.get("schema_version_before") == cur
+              and stg.get("schema_version_after") == cur and stg.get("migrations_applied") == [],
+              f"{rc} {str(stg)[:200]} {err[:120]}")
         check("stage: source_unchanged и метрики копии (intents.total=1)",
               stg.get("source_unchanged") is True and (stg.get("metrics") or {}).get("intents.total") == 1, str(stg.get("metrics"))[:160])
 
-        # 3. «деплой» на копии: новая таблица + изменённые данные + schema_version 12
+        # 3. «деплой» на копии: новая таблица + изменённые данные + schema_version +1
         c = sqlite3.connect(work_db)
         c.execute("CREATE TABLE hotfix_change (x INTEGER)")
         c.execute("INSERT INTO hotfix_change VALUES (1)")
         c.execute("UPDATE intents SET status='withdrawn' WHERE intent_id=?", (i1,))
-        c.execute("INSERT INTO schema_version (version, applied_at) VALUES (12, '2026-12-16T00:00:00Z')")
+        c.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, '2026-12-16T00:00:00Z')", (nxt,))
         c.commit(); c.close()
-        check("подготовка: копия изменена (schema_version=12, intents.withdrawn=1)",
-              [r_[0] for r_ in ro(work_db).execute("SELECT MAX(version) FROM schema_version")] == [12], "")
+        check("подготовка: копия изменена (schema_version=%d, intents.withdrawn=1)" % nxt,
+              [r_[0] for r_ in ro(work_db).execute("SELECT MAX(version) FROM schema_version")] == [nxt], "")
 
         # rollback на копии
         rc, rb, err = run("rollback", "--db", work_db, "--backup", bk)
         check("rollback: rc 0, rolled_back=true, metrics_equal=true",
               rc == 0 and rb.get("rolled_back") is True and rb.get("metrics_equal") is True, f"{rc} {str(rb)[:300]} {err[:150]}")
-        check("rollback вернул прежнюю версию схемы: 12 -> 11",
-              rb.get("schema_version_before") == 12 and rb.get("schema_version_after") == 11
-              and rb.get("backup_schema_version") == 11, str({k: rb.get(k) for k in ('schema_version_before', 'schema_version_after')}))
+        check("rollback вернул прежнюю версию схемы: %d -> %d" % (nxt, cur),
+              rb.get("schema_version_before") == nxt and rb.get("schema_version_after") == cur
+              and rb.get("backup_schema_version") == cur,
+              str({k: rb.get(k) for k in ('schema_version_before', 'schema_version_after')}))
         cow = ro(work_db)
         tbls = [x[0] for x in cow.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         n_int = cow.execute("SELECT COUNT(*) FROM intents").fetchone()[0]
