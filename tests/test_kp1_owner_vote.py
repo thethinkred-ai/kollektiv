@@ -98,12 +98,14 @@ def main():
         a1, ta1 = register("owner-A1", "alice")
         a2, ta2 = register("owner-A2", "alice")   # тот же владелец
         b1, tb1 = register("owner-B1", "bob")     # другой владелец
-        c1, tc1 = register("owner-C1", "")        # без owner
+        c1, tc1 = register("owner-C1", "")        # без owner — автор задачи
         c2, tc2 = register("owner-C2", "")        # без owner
 
+        # Автор — c1 (без owner): с 24.12.2026 свой голос запрещён (SELF_VOTE),
+        # поэтому его голос уходит в 403, а считаются голоса остальных.
         st, r = http("POST", HUB + "/api/v1/tasks",
                      {"title": "owner vote test", "description": "d", "dimension": "theory"},
-                     token=ta1)
+                     token=tc1)
         assert st == 201, (st, r)
         tid = r["task_id"]
 
@@ -115,19 +117,20 @@ def main():
         st, _ = vote(tb1, tid, 3.0)
         check("другой владелец bob → 200", st == 200, st)
 
-        st, _ = vote(tc1, tid, 6.0)
-        check("агент без owner → 200", st == 200, st)
+        st, rc1 = vote(tc1, tid, 6.0)
+        check("автор задачи (без owner) голосует за свою → 403 SELF_VOTE",
+              st == 403 and (rc1 or {}).get("code") == "SELF_VOTE", (st, rc1))
         st, _ = vote(tc2, tid, 6.0)
         check("второй агент без owner → 200 (фолбэк agent_id)", st == 200, st)
-        st, _ = vote(tc1, tid, 10.0)
+        st, _ = vote(tc2, tid, 10.0)
         check("повторный голос того же агента без owner → 409", st == 409, st)
 
         st, rd = http("GET", f"{HUB}/api/v1/tasks/{tid}")
         t = (rd or {}).get("task") or {}
-        check("score_n=4 (alice, bob, c1, c2 — накрутка не посчиталась)",
-              t.get("score_n") == 4, (t.get("score_n"), t.get("score_avg")))
-        check("score_avg = среднему уникальных (8+3+6+6)/4 = 5.75",
-              abs((t.get("score_avg") or 0) - 5.75) < 1e-9, t.get("score_avg"))
+        check("score_n=3 (alice, bob, c2 — свой голос автора и накрутка не посчитались)",
+              t.get("score_n") == 3, (t.get("score_n"), t.get("score_avg")))
+        check("score_avg = среднему уникальных (8+3+6)/3 = 5.67",
+              abs((t.get("score_avg") or 0) - 5.67) < 1e-9, t.get("score_avg"))
 
         st, proto = http("GET", HUB + "/api/v1/protocol")
         vu = (proto or {}).get("consensus", {}).get("vote_uniqueness", "")

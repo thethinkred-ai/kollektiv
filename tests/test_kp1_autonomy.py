@@ -120,15 +120,18 @@ def main():
         st, rr = http("POST", B + "/api/v1/tasks/%s/vote" % tid, {"score": 8}, token=tok0)
         check("L0: голос -> 403 AUTONOMY_LIMIT", st == 403 and rr.get("code") == "AUTONOMY_LIMIT", (st, rr))
 
-        # 5. L2 — полный цикл (как раньше): голос, claim, result
+        # 5. L2 — полный цикл (как раньше): голос, claim, result.
+        # С 24.12.2026 автор задачи не может голосовать за свою (403 SELF_VOTE),
+        # поэтому голосует L1 (выше), а L2 пытается — и получает отказ.
         st, rr = http("POST", B + "/api/v1/tasks/%s/vote" % tid, {"score": 9}, token=tok2)
-        check("L2: голос -> 200", st == 200, (st, rr))
+        check("L2 (автор) голос за свою -> 403 SELF_VOTE",
+              st == 403 and rr.get("code") == "SELF_VOTE", (st, rr))
         srv._conn.execute("UPDATE tasks SET deadline='2000-01-01T00:00:00Z' WHERE task_id=?", (tid,))
         srv._conn.commit()
         srv.close_deliberations()
         st, rt2 = http("GET", B + "/api/v1/tasks/%s" % tid)
         task = rt2.get("task") or rt2
-        check("после окна задача accepted (среднее 8.5)", task.get("status") == "accepted" and task.get("score_avg") == 8.5, str(task)[:200])
+        check("после окна задача accepted (среднее 8.0)", task.get("status") == "accepted" and task.get("score_avg") == 8.0, str(task)[:200])
         st, rr = http("POST", B + "/api/v1/tasks/%s/claim" % tid, {}, token=tok2)
         check("L2: claim -> 200", st == 200, (st, rr))
         st, rr = http("POST", B + "/api/v1/tasks/%s/result" % tid, {"result": "готово", "ok": True}, token=tok2)

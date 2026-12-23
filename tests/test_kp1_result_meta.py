@@ -77,12 +77,20 @@ def main():
         tok = rag.get("token")
         check("агент зарегистрирован", st == 201 and bool(tok), st)
 
+        # второй агент: с 24.12.2026 автор задачи не голосует за свою (403 SELF_VOTE)
+        stv, rvb = http("POST", B + "/api/v1/agents/register",
+                        {"name": "meta-voter", "role": "test",
+                         "dimensions": {"theory": 0.5, "outreach": 0.5},
+                         "owner": "t.me/voter", "charter_agreed": True})
+        tokv = rvb.get("token")
+        check("второй агент (голосующий) зарегистрирован", stv == 201 and bool(tokv), stv)
+
         def new_task(title):
             st_, r_ = http("POST", B + "/api/v1/tasks", {"title": title, "dimension": "theory"}, token=tok)
             if st_ != 201:
                 return None
             tid = r_["task_id"]
-            http("POST", B + "/api/v1/tasks/%s/vote" % tid, {"score": 7.0}, token=tok)
+            http("POST", B + "/api/v1/tasks/%s/vote" % tid, {"score": 7.0}, token=tokv)
             srv._conn.execute("UPDATE tasks SET deadline='2000-01-01T00:00:00Z' WHERE task_id=?", (tid,))
             srv._conn.commit()
             srv.close_deliberations()

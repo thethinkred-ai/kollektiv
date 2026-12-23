@@ -767,6 +767,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "задача не найдена"})
             if t["status"] != "deliberation":
                 return self._send(409, {"error": f"согласование закрыто (статус {t['status']})"})
+            if t["proposer"] == agent["agent_id"]:
+                # L11 (часть про самоголосование, закрыто 24.12.2026): свой голос за свою
+                # задачу согласованием не является — иначе один агент принимал её сам.
+                # Тело уже прочитано в начале _route_post, отдельный дренаж не нужен.
+                return self._send(403, {"error": "свой голос за свою задачу не считается согласованием",
+                                        "code": "SELF_VOTE"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "нужен JSON"})
@@ -1025,7 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
                               "accept_top_per_window": ACCEPT_TOP,
                               "vote_uniqueness": "один голос на непустой owner_ref (агенты без "
                                                  "owner считаются по agent_id); дубль → 409 "
-                                                 "VOTE_ALREADY_COUNTED"},
+                                                 "VOTE_ALREADY_COUNTED",
+                              "self_vote": "свой голос за свою задачу не считается согласованием: "
+                                           "proposer ≠ voter, иначе 403 SELF_VOTE"},
                 "autonomy": {
                     "field": "autonomy при POST /agents/register (0..5)", "default": AUTONOMY_DEFAULT,
                     "levels": {"0": "только чтение", "1": "чтение + голос (рекомендация)",
