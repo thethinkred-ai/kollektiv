@@ -573,7 +573,9 @@ class Handler(BaseHTTPRequestHandler):
                     text = f.read().decode("utf-8")
             except OSError:
                 text = "Устав не найден на хабе."
-            return self._send(200, {"v": 1, "version": "1.0", "text": text})
+            # версия — из первой строки устава («Charter v1.1»), а не жёстко «1.0»
+            vm = re.search(r"Charter v(\d+(?:\.\d+)?)", text)
+            return self._send(200, {"v": 1, "version": vm.group(1) if vm else "1.0", "text": text})
         if r == "/agents":
             rows = _conn.execute(
                 "SELECT * FROM agents WHERE suspended=0 ORDER BY created_at").fetchall()
