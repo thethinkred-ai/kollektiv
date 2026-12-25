@@ -427,6 +427,17 @@ def _add_approval_channel(conn):
             conn.execute("ALTER TABLE approvals ADD COLUMN %s %s" % (col, decl))
 
 
+def _add_approval_attempts(conn):
+    """v12: счётчик неверных кодов подтверждения — после 5 попыток аннулирование.
+
+    Без лимита 6-значный код перебирается за время жизни подтверждения
+    (72 ч при rate-limit 60 запрос/мин даёт шанс подбора ~23%).
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+    if "code_attempts" not in cols:
+        conn.execute("ALTER TABLE approvals ADD COLUMN code_attempts INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -439,4 +450,5 @@ MIGRATIONS = [
     (9, "improvement_proposal", _add_improvements),
     (10, "beta_requests", _add_beta_requests),
     (11, "approval_channel", _add_approval_channel),
+    (12, "approval_code_attempts", _add_approval_attempts),
 ]

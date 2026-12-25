@@ -17,7 +17,7 @@ jobs:
         run: |
           python -m py_compile hub/server.py client/kollektiv_client.py client/kollektiv_client_v2.py \
             integrations/caos/caos_client.py integrations/caos/caos_bridge.py \
-            agent/first_cycle.py deploy/hoster_dns.py \
+            agent/first_cycle.py agent/three_agents_cycle.py deploy/hoster_dns.py \
             migrations/migrator.py migrations/kp1.py migrations/kp2.py \
             scripts/experiment.py scripts/rollout.py
 
@@ -45,3 +45,34 @@ jobs:
           curl -fsS http://127.0.0.1:3099/api/v1/protocol | head -c 120
           echo
           cd client && python -c "import kollektiv_client as k; print('sdk:', getattr(k, '__version__', 'ok'))"
+
+      - name: Charter served from the repo (503 without the file)
+        run: |
+          mkdir -p /tmp/kol-charter
+          # штатный путь: файл есть в репозитории -> 200 + sha256
+          KOLLEKTIV_PORT=3097 KOLLEKTIV_DB=/tmp/kol-charter/hub.db python hub/server.py &
+          PID1=$!
+          sleep 2
+          curl -fsS http://127.0.0.1:3097/api/v1/charter | grep -q '"version"' && echo "charter: ok"
+          curl -fsS http://127.0.0.1:3097/api/v1/protocol | grep -q '"sha256"' && echo "protocol.charter: ok"
+          kill $PID1 2>/dev/null || true
+          # файл устава недоступен -> 503 CHARTER_UNAVAILABLE
+          # (соглашаться с текстом, которого не видно, нельзя)
+          KOLLEKTIV_PORT=3096 KOLLEKTIV_DB=/tmp/kol-charter/hub2.db \
+            KOLLEKTIV_CHARTER_FILE=/tmp/kol-charter/no-such-charter.md python hub/server.py &
+          PID2=$!
+          sleep 2
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3096/api/v1/charter)
+          kill $PID2 2>/dev/null || true
+          [ "$code" = "503" ] || { echo "charter missing -> expected 503, got $code"; exit 1; }
+          echo "charter missing -> 503 CHARTER_UNAVAILABLE: ok"
+
+      - name: Independent-role cycle (propose != vote != execute, three owners)
+        run: |
+          mkdir -p /tmp/kol-cycle
+          KOLLEKTIV_PORT=3098 KOLLEKTIV_DB=/tmp/kol-cycle/hub.db \
+            KOLLEKTIV_DELIB_H=0.003 KOLLEKTIV_BG_INTERVAL_S=2 python hub/server.py &
+          PID=$!
+          sleep 2
+          python agent/three_agents_cycle.py --base http://127.0.0.1:3098 --creds /tmp/kol-cycle --timeout 90
+          kill $PID 2>/dev/null || true

@@ -285,6 +285,35 @@ def main():
         check("после ошибок ссылка ещё работает: decline -> 200", st == 200 and r.get("answer") == "decline", (st, r))
         st, cm3 = http("GET", KP2 + "/api/v2/commitments/%s" % cid3, token=t1)
         check("обязательство declined", (cm3.get("commitment") or {}).get("status") == "declined", str(cm3)[:160])
+
+        # ---------- 8. перебор кода ограничен: 5 неверных попыток -> аннулирование (25.12.2026)
+        st, c4 = http("POST", KP2 + "/api/v2/commitments", {"text": "Четвёртая: перебор кода"}, token=t2)
+        cid4 = c4.get("commitment_id")
+        st, ap4 = http("POST", KP2 + "/api/v2/commitments/%s/request-approval" % cid4, {}, token=t2)
+        aid4 = ap4.get("approval_id")
+        real_code = (ap4.get("code") or "")
+        check("agent-relay: код выдан для теста перебора", st == 201 and bool(aid4) and bool(real_code), (st, ap4))
+        last = {}
+        for i in range(1, 6):
+            st, last = http("POST", KP2 + "/api/v2/approvals/%s/answer" % aid4,
+                            {"answer": "approve", "code": "%06d" % (100000 - i)}, token=t2)
+            if i < 5:
+                check("неверный код %d/5 -> 403 BAD_APPROVAL_CODE (с остатком попыток)" % i,
+                      st == 403 and last.get("code") == "BAD_APPROVAL_CODE"
+                      and "осталось попыток" in (last.get("error") or ""), (st, last))
+            else:
+                check("неверный код 5/5 -> 403 APPROVAL_ANNULLED (аннулировано)",
+                      st == 403 and last.get("code") == "APPROVAL_ANNULLED", (st, last))
+        st, g4 = http("GET", KP2 + "/api/v2/approvals/%s" % aid4, token=t2)
+        av4 = g4.get("approval") or {}
+        check("аннулирование записано: answer=decline, confirmed_via=code_exhausted",
+              av4.get("answer") == "decline" and av4.get("confirmed_via") == "code_exhausted", str(av4)[:200])
+        st, cm4 = http("GET", KP2 + "/api/v2/commitments/%s" % cid4, token=t2)
+        check("обязательство declined после аннулирования", (cm4.get("commitment") or {}).get("status") == "declined", str(cm4)[:160])
+        st, again4 = http("POST", KP2 + "/api/v2/approvals/%s/answer" % aid4,
+                          {"answer": "approve", "code": real_code}, token=t2)
+        check("верный код после аннулирования не принимается: 409 ALREADY_ANSWERED",
+              st == 409 and again4.get("code") == "ALREADY_ANSWERED", (st, again4))
     finally:
         for p in procs:
             try:

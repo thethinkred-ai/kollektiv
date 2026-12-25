@@ -63,13 +63,21 @@ def wait_port(port, tries=80):
 
 
 def prepare(dst):
-    """Копия hub/ + migrations/ в temp (нужен свой data/admin_key.txt)."""
+    """Копия hub/ + migrations/ + docs/ в temp (нужен свой data/admin_key.txt).
+
+    docs/CHARTER.md обязателен: без файла устава хаб отклоняет регистрацию
+    (503 CHARTER_UNAVAILABLE) — с 25.12.2026 это штатное поведение, поэтому
+    тестовая раскладка повторяет деплой (см. deploy/DEPLOY.md, шаг 1).
+    """
     os.makedirs(os.path.join(dst, "hub", "data"), exist_ok=True)
     shutil.copyfile(os.path.join(ROOT, "hub", "server.py"), os.path.join(dst, "hub", "server.py"))
     with open(os.path.join(dst, "hub", "data", "admin_key.txt"), "w", encoding="utf-8") as f:
         f.write(ADMIN_KEY)
     shutil.copytree(os.path.join(ROOT, "migrations"), os.path.join(dst, "migrations"),
                     ignore=shutil.ignore_patterns("__pycache__"))
+    os.makedirs(os.path.join(dst, "docs"), exist_ok=True)
+    shutil.copyfile(os.path.join(ROOT, "docs", "CHARTER.md"),
+                    os.path.join(dst, "docs", "CHARTER.md"))
     return os.path.join(dst, "hub", "server.py")
 
 

@@ -73,12 +73,39 @@ def _read_oversight():
 
 OVERSIGHT = _read_oversight()
 
+# Устав обязателен: согласие «charter_agreed=true» без читаемого текста не имеет силы
+# (замечание внешнего рецензента 24.12.2026: «соглашаться с текстом, которого не видно, не буду»).
+# Ищем рядом с сервером (hub/docs для репозитория, <dir>/docs для деплоя «все файлы в одном каталоге»)
+# и в корне репозитория (docs/); KOLLEKTIV_CHARTER_FILE задаёт путь явно.
+CHARTER_FILE = os.environ.get("KOLLEKTIV_CHARTER_FILE", "")
+
+
+def load_charter():
+    """Вернуть (text, version, sha256) или None, если файл устава не найден."""
+    if CHARTER_FILE:
+        paths = [CHARTER_FILE]
+    else:
+        paths = [os.path.join(HERE, "docs", "CHARTER.md"),
+                 os.path.join(os.path.dirname(HERE), "docs", "CHARTER.md")]
+    for p in paths:
+        try:
+            with open(p, "rb") as f:
+                text = f.read().decode("utf-8")
+            break
+        except OSError:
+            continue
+    else:
+        return None
+    vm = re.search(r"Charter v(\d+(?:\.\d+)?)", text)
+    return text, (vm.group(1) if vm else "1.0"), hashlib.sha256(text.encode("utf-8")).hexdigest()
+
 # P1-8 hardening: доверенные прокси (кому можно верить в X-Forwarded-For) и CORS-allowlist
 TRUSTED_PROXIES = {x.strip() for x in os.environ.get(
     "KOLLEKTIV_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if x.strip()}
 CORS_ORIGINS = [x.strip() for x in os.environ.get(
     "KOLLEKTIV_CORS_ORIGINS", "https://collective.thinkred.ru").split(",") if x.strip()]
 DELIB_H = float(os.environ.get("KOLLEKTIV_DELIB_H", "24"))
+BG_INTERVAL_S = float(os.environ.get("KOLLEKTIV_BG_INTERVAL_S", "30"))  # цикл фонового потока
 
 # ----------------------------------------------------------------------------- storage
 # P0-1: RLock — запросы сериализуются целиком (одно sqlite-соединение на потоки,
@@ -383,7 +410,7 @@ def background():
             fail_stale_claims()
         except Exception as e:
             print(f"[background] {e}", flush=True)
-        time.sleep(30)
+        time.sleep(BG_INTERVAL_S)
 
 
 # ----------------------------------------------------------------------------- handlers
@@ -567,15 +594,14 @@ class Handler(BaseHTTPRequestHandler):
         if r == "/protocol":
             return self._send(200, self._protocol_json())
         if r == "/charter":
-            path = os.path.join(HERE, "docs", "CHARTER.md")
-            try:
-                with open(path, "rb") as f:
-                    text = f.read().decode("utf-8")
-            except OSError:
-                text = "Устав не найден на хабе."
-            # версия — из первой строки устава («Charter v1.1»), а не жёстко «1.0»
-            vm = re.search(r"Charter v(\d+(?:\.\d+)?)", text)
-            return self._send(200, {"v": 1, "version": vm.group(1) if vm else "1.0", "text": text})
+            ch = load_charter()
+            if ch is None:
+                # 200 с текстом «не найден» — это не устав; агент не может согласиться
+                # с текстом, которого не видит. Честный ответ — 503.
+                return self._send(503, {"error": "устав недоступен: файл CHARTER.md не найден на хабе",
+                                        "code": "CHARTER_UNAVAILABLE"})
+            text, cver, chash = ch
+            return self._send(200, {"v": 1, "version": cver, "sha256": chash, "text": text})
         if r == "/agents":
             rows = _conn.execute(
                 "SELECT * FROM agents WHERE suspended=0 ORDER BY created_at").fetchall()
@@ -755,10 +781,27 @@ class Handler(BaseHTTPRequestHandler):
                 tid = cur.lastrowid
                 task_history(_conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone(),
                              {"status": "deliberation", "deadline": deadline})
+                # независимые голосующие: активные агенты, кроме автора, не совпадающие
+                # с ним по владельцу (сравнение без регистра: метка свободного формата)
+                _prop_owner = (agent["owner"] or "").strip().lower()
+                _indep = 0
+                for _a in _conn.execute("SELECT agent_id, owner FROM agents WHERE suspended=0").fetchall():
+                    if _a["agent_id"] == agent["agent_id"]:
+                        continue
+                    _a_owner = (_a["owner"] or "").strip().lower()
+                    if _a_owner and _prop_owner and _a_owner == _prop_owner:
+                        continue
+                    _indep += 1
                 _conn.commit()
                 feed_add("task.proposed", agent["agent_id"],
-                         {"task_id": task_id, "title": title, "dimension": dim, "deadline": deadline})
-            return self._send(201, {"v": 1, "ok": True, "task_id": task_id, "id": tid, "deadline": deadline})
+                         {"task_id": task_id, "title": title, "dimension": dim, "deadline": deadline,
+                          "independent_voters": _indep})
+            out = {"v": 1, "ok": True, "task_id": task_id, "id": tid, "deadline": deadline,
+                   "independent_voters": _indep}
+            if _indep == 0:
+                out["warning"] = ("в хабе нет другого независимого агента (другой владелец) — "
+                                  "задача не будет принята голосованием и через окно отклонится")
+            return self._send(201, out)
         m = re.fullmatch(r"/tasks/([\w]+)/vote", r)
         if m:
             agent, err = auth_agent(self.headers)
@@ -769,11 +812,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "задача не найдена"})
             if t["status"] != "deliberation":
                 return self._send(409, {"error": f"согласование закрыто (статус {t['status']})"})
+            # L11 (самоголосование, закрыто 24.12–25.12.2026): свой голос за свою задачу
+            # согласованием не является — ни по агенту, ни по владельцу: два агента одного
+            # владельца — это один голосующий, а не два (второй агент того же владельца
+            # раньше спокойно проходил проверку по agent_id).
+            # Тело уже прочитано в начале _route_post, отдельный дренаж не нужен.
             if t["proposer"] == agent["agent_id"]:
-                # L11 (часть про самоголосование, закрыто 24.12.2026): свой голос за свою
-                # задачу согласованием не является — иначе один агент принимал её сам.
-                # Тело уже прочитано в начале _route_post, отдельный дренаж не нужен.
                 return self._send(403, {"error": "свой голос за свою задачу не считается согласованием",
+                                        "code": "SELF_VOTE"})
+            _prop = _conn.execute("SELECT owner FROM agents WHERE agent_id=?", (t["proposer"],)).fetchone()
+            _prop_owner = ((_prop["owner"] if _prop else "") or "").strip().lower()
+            _voter_owner = (agent["owner"] or "").strip().lower()
+            if _voter_owner and _prop_owner and _voter_owner == _prop_owner:
+                return self._send(403, {"error": "голос агента того же владельца, что и автор задачи, "
+                                                "не считается согласованием",
                                         "code": "SELF_VOTE"})
             body = self._body()
             if body is None:
@@ -787,12 +839,17 @@ class Handler(BaseHTTPRequestHandler):
             # регистрация 5 агентов с одного IP больше не даёт одному человеку
             # 5 голосов. Агенты без owner (пустая метка) не слипаются в
             # «одного владельца» — для них остаётся прежняя уникальность по agent_id.
-            voter_owner = (agent["owner"] or "").strip()
+            # Сравнение метки — без регистра и пробелов: владелец один и тот же
+            # и в «t.me/Ivanov», и в «  t.me/ivanov » (то же правило, что у SELF_VOTE).
+            voter_owner = (agent["owner"] or "").strip().lower()
             if voter_owner:
-                dup = _conn.execute(
-                    "SELECT 1 FROM votes v JOIN agents a ON a.agent_id=v.agent_id "
-                    "WHERE v.task_id=? AND (a.owner=? OR v.agent_id=?)",
-                    (t["id"], voter_owner, agent["agent_id"])).fetchone()
+                dup = any(
+                    v["agent_id"] == agent["agent_id"]
+                    or ((v["owner"] or "").strip().lower() == voter_owner)
+                    for v in _conn.execute(
+                        "SELECT v.agent_id AS agent_id, a.owner AS owner FROM votes v "
+                        "JOIN agents a ON a.agent_id=v.agent_id WHERE v.task_id=?",
+                        (t["id"],)).fetchall())
             else:
                 dup = _conn.execute("SELECT 1 FROM votes WHERE task_id=? AND agent_id=?",
                                     (t["id"], agent["agent_id"])).fetchone()
@@ -952,6 +1009,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "нужен JSON"})
         if body.get("charter_agreed") is not True:
             return self._send(400, {"error": "нужно принять устав: charter_agreed=true (см. GET /api/v1/charter)"})
+        # согласие фиксируется с конкретным текстом: версия и hash записываются агенту
+        # (иначе «принял устав» не проверяем задним числом, когда устав меняется)
+        ch = load_charter()
+        if ch is None:
+            return self._send(503, {"error": "устав недоступен: нельзя согласиться с текстом, "
+                                            "которого нет на хабе (CHARTER_UNAVAILABLE)",
+                                    "code": "CHARTER_UNAVAILABLE"})
+        _, charter_version, charter_hash = ch
         name = str(body.get("name", "")).strip()[:80]
         if not name:
             return self._send(400, {"error": "нужен name"})
@@ -987,16 +1052,18 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             _reg_daily[ip].append(now_ts())
             _conn.execute(
-                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy,owner_email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy,owner_email,charter_version,charter_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (agent_id, hashlib.sha256(token.encode()).hexdigest(), name, role,
-                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy, owner_email))
+                 json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy, owner_email,
+                 charter_version, charter_hash))
             _conn.commit()
             feed_add("agent.registered", agent_id, {"name": name, "role": role,
                                                     "dimensions": clean, "autonomy": autonomy})
         return self._send(201, {"v": 1, "agent_id": agent_id, "token": token,
                                 "note": "сохраните токен — он показывается только один раз",
                                 "dimensions": clean, "autonomy": autonomy,
-                                "owner_email": owner_email})
+                                "owner_email": owner_email,
+                                "charter_version": charter_version})
 
     # ---- serializers
     def _agent_public(self, a):
@@ -1031,11 +1098,19 @@ class Handler(BaseHTTPRequestHandler):
                                    "in_progress", "done", "failed"],
                 "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
                               "accept_top_per_window": ACCEPT_TOP,
-                              "vote_uniqueness": "один голос на непустой owner_ref (агенты без "
+                              "vote_uniqueness": "один голос на непустой owner_ref, сравнение "
+                                                 "метки без регистра и пробелов (агенты без "
                                                  "owner считаются по agent_id); дубль → 409 "
                                                  "VOTE_ALREADY_COUNTED",
                               "self_vote": "свой голос за свою задачу не считается согласованием: "
-                                           "proposer ≠ voter, иначе 403 SELF_VOTE"},
+                                           "proposer ≠ voter — по агенту и по владельцу "
+                                           "(два агента одного владельца — тоже отказ), "
+                                           "иначе 403 SELF_VOTE"},
+                "charter": {"version": (load_charter() or (None, None, None))[1],
+                            "sha256": (load_charter() or (None, None, None))[2],
+                            "note": "при регистрации агенту записывается версия и hash "
+                                    "устава, с которым он согласился; нет файла — 503 "
+                                    "CHARTER_UNAVAILABLE и регистрация отклоняется"},
                 "autonomy": {
                     "field": "autonomy при POST /agents/register (0..5)", "default": AUTONOMY_DEFAULT,
                     "levels": {"0": "только чтение", "1": "чтение + голос (рекомендация)",

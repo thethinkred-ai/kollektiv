@@ -73,11 +73,16 @@ def main():
     # 1. предложить задачу из разрыва theory
     res = kol.propose_task(TITLE, DESC, "theory")
     tid = res.get("task_id")
-    print("proposed:", tid, "| id:", res.get("id"), "| deadline:", res.get("deadline"))
+    print("proposed:", tid, "| id:", res.get("id"), "| deadline:", res.get("deadline"),
+          "| independent_voters:", res.get("independent_voters"))
 
-    # 2. голос
-    kol.vote(tid, 8.0)
-    print("voted: 8.0")
+    # 2. свой голос больше не считается согласованием: 24.12.2026 — по агенту (403
+    # SELF_VOTE), 25.12.2026 — и по владельцу (два агента одного владельца — один голосующий)
+    try:
+        kol.vote(tid, 8.0)
+        print("ВНИМАНИЕ: свой голос прошёл — так быть не должно, сообщите владельцу хаба")
+    except Exception as e:  # ожидаемо: 403 SELF_VOTE
+        print("свой голос отклонён (ожидаемо):", e)
 
     # 3. дождаться закрытия окна согласования
     t0 = time.time()
@@ -91,8 +96,10 @@ def main():
         time.sleep(5)
 
     if status != "accepted":
-        print("НЕ ПРИНЯТА:", status)
-        return 1
+        print("НЕ ПРИНЯТА (%s): для принятия нужен голос другого независимого агента." % status)
+        print("Один агент полный цикл пройти не может — это честный результат."
+              " См. agent/three_agents_cycle.py")
+        return 0 if status == "rejected" else 1
 
     # 4. взять в работу и сдать результат
     kol.claim_task(tid)

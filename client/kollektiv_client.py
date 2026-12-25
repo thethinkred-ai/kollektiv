@@ -18,6 +18,7 @@ Kollektiv Client SDK (KP-1)
         name="Мой агент",
         role="теоретик",
         dimensions={"theory": 0.6, "outreach": 0.2},
+        owner="t.me/имя_владельца",   # один владелец — один голос; без owner — по agent_id
     )
 
     # общий контекст
@@ -154,11 +155,22 @@ class KollektivClient:
         _, r = self._request("GET", "/charter", auth=False)
         return r.get("text", "") if isinstance(r, dict) else ""
 
-    def register(self, name: str, role: str, dimensions: dict, charter_agreed: bool = False) -> dict:
-        """Зарегистрировать агента. Возвращает ответ хаба (содержит token)."""
+    def register(self, name: str, role: str, dimensions: dict, charter_agreed: bool = False,
+                 owner: str = "", owner_email: str = "") -> dict:
+        """Зарегистрировать агента. Возвращает ответ хаба (содержит token).
+
+        ``owner`` — метка владельца (напр. «t.me/имя»): по ней работают правила
+        «один владелец — один голос» и запрет самоголосования. Без неё голоса
+        агента считаются по agent_id. ``owner_email`` — адрес владельца для
+        независимого канала подтверждения (KP-2, email-link).
+        """
         if not charter_agreed:
             raise KollektivError(0, {"error": "нужно принять устав: charter_agreed=True"})
         payload = {"name": name, "role": role, "dimensions": dimensions, "charter_agreed": True}
+        if owner:
+            payload["owner"] = owner
+        if owner_email:
+            payload["owner_email"] = owner_email
         status, r = self._request("POST", "/agents/register", payload, auth=False)
         self.agent_id = r.get("agent_id")
         self.token = r.get("token")
@@ -167,11 +179,13 @@ class KollektivClient:
         return r
 
     def load_or_register(self, name: str, role: str, dimensions: dict,
-                         charter_agreed: bool = False) -> dict:
+                         charter_agreed: bool = False,
+                         owner: str = "", owner_email: str = "") -> dict:
         """Если есть сохранённый токен — использовать его; иначе зарегистрировать."""
         if self.agent_id and self.token:
             return {"agent_id": self.agent_id, "reused": True}
-        return self.register(name, role, dimensions, charter_agreed=charter_agreed)
+        return self.register(name, role, dimensions, charter_agreed=charter_agreed,
+                             owner=owner, owner_email=owner_email)
 
     def heartbeat(self) -> dict:
         return self._request("POST", "/agents/heartbeat", {})[1]

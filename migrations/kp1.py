@@ -121,10 +121,23 @@ def _add_owner_email(conn):
         conn.execute("ALTER TABLE agents ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
 
 
+def _add_charter_binding(conn):
+    """v6: версия и hash устава, с которым агент согласился при регистрации.
+
+    Согласие без фиксации текста не проверяемо задним числом: при смене устава
+    видно, кто принимал какую версию (или старую «1» без hash — до этой миграции).
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+    for col in ("charter_version", "charter_hash"):
+        if col not in cols:
+            conn.execute("ALTER TABLE agents ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
     (3, "agent_autonomy", _add_autonomy),
     (4, "task_result_meta", _add_result_meta),
     (5, "agent_owner_email", _add_owner_email),
+    (6, "agent_charter_binding", _add_charter_binding),
 ]

@@ -47,6 +47,8 @@ HUB_DB = os.environ.get("KOLLEKTIV_HUB_DB", os.path.join(HERE, "..", "hub", "dat
 PORT = int(os.environ.get("KOLLEKTIV_KP2_PORT", "3020"))
 APPROVAL_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_H", "72"))
 APPROVAL_LINK_TTL_H = float(os.environ.get("KOLLEKTIV_KP2_APPROVAL_LINK_H", str(APPROVAL_TTL_H)))
+# после этого числа неверных кодов подтверждение аннулируется (decline, confirmed_via=code_exhausted)
+APPROVAL_CODE_ATTEMPTS = int(os.environ.get("KOLLEKTIV_KP2_APPROVAL_CODE_ATTEMPTS", "5"))
 # ---- канал подтверждения человека: письмо со ссылкой (K2)
 SMTP_HOST = os.environ.get("KOLLEKTIV_KP2_SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("KOLLEKTIV_KP2_SMTP_PORT", "465") or "465")
@@ -1715,7 +1717,8 @@ class Handler(BaseHTTPRequestHandler):
             since = q.get("since", ["0"])[0]
             last = int(since) if since.isdigit() else 0
             adm = self.headers.get("X-Admin-Key", "")
-            is_admin = bool(KP2_ADMIN_KEY) and adm == KP2_ADMIN_KEY
+            # constant-time: plain == раскрывает длину/префикс ключа по времени ответа
+            is_admin = bool(KP2_ADMIN_KEY) and hmac.compare_digest(adm, KP2_ADMIN_KEY)
             ag = None if is_admin else self._agent()
             if not is_admin and not ag:
                 return self._err(401, "AUTH_REQUIRED", "нужен X-Admin-Key или Bearer-токен агента")
@@ -2880,7 +2883,31 @@ class Handler(BaseHTTPRequestHandler):
             if answer not in ("approve", "decline", "modify"):
                 return self._err(400, "BAD_ANSWER", "answer ∈ approve|decline|modify")
             if answer == "approve" and hashlib.sha256(code.encode()).hexdigest() != a["code_hash"]:
-                return self._err(403, "BAD_APPROVAL_CODE", "неверный код подтверждения")
+                # лимит попыток (25.12.2026): без него 6-значный код перебирается за срок
+                # жизни подтверждения (72 ч × 60 запрос/мин — шанс подбора десятки процентов)
+                att = int(a["code_attempts"] or 0) + 1
+                if att >= APPROVAL_CODE_ATTEMPTS:
+                    now = now_iso()
+                    _conn.execute(
+                        "UPDATE approvals SET answer='decline', answer_text=?, answered_at=?, "
+                        "confirmed_via='code_exhausted', version=version+1 WHERE approval_id=?",
+                        ("код введён неверно %d раз — подтверждение аннулировано" % att,
+                         now, a["approval_id"]))
+                    if a["subject_type"] == "commitment":
+                        _conn.execute("UPDATE commitments SET status='declined', updated_at=? WHERE commitment_id=?",
+                                      (now, a["subject_id"]))
+                        feed_add("commitment.declined", ag["agent_id"],
+                                 {"commitment_id": a["subject_id"], "answer": "decline",
+                                  "reason": "code_exhausted"})
+                    _conn.commit()
+                    return self._err(403, "APPROVAL_ANNULLED",
+                                     "код введён неверно %d раз — подтверждение аннулировано (decline)" % att)
+                _conn.execute("UPDATE approvals SET code_attempts=? WHERE approval_id=?",
+                              (att, a["approval_id"]))
+                _conn.commit()
+                return self._err(403, "BAD_APPROVAL_CODE",
+                                 "неверный код подтверждения (осталось попыток: %d)"
+                                 % (APPROVAL_CODE_ATTEMPTS - att))
             now = now_iso()
             _conn.execute(
                 "UPDATE approvals SET answer=?, answer_text=?, answered_at=?, confirmed_via='agent-relay', version=version+1 WHERE approval_id=?",

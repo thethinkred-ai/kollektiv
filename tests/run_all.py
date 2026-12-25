@@ -29,6 +29,8 @@ ORDER = [
     "test_kp1_vote_avg.py",
     "test_kp1_owner_vote.py",
     "test_kp1_self_vote.py",
+    "test_kp1_self_vote_owner.py",
+    "test_kp1_charter.py",
     "test_kp1_autonomy.py",
     "test_kp1_result_meta.py",
     "test_kp2_audit.py",
