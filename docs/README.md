@@ -28,6 +28,13 @@
 | [ROLLOUT.md](ROLLOUT.md) | **сделан (16.12.2026)** | P4-3 — раскатка/откат/мониторинг: `scripts/rollout.py`, правило «только аддитивные миграции» |
 | [DEPLOY-KP2.md](DEPLOY-KP2.md) | **beta (16.12.2026)** | развёртывание KP-2 «beta для своих» на VPS: юнит `kollektiv-kp2`, nginx `/api/v2/`, allowlist, админ-ключ, бэкап, откат, curl-примеры |
 
+## Внешние материалы — диспозиции
+
+| Документ | О чём |
+|---|---|
+| [EXTERNAL-REVIEW-2026-12-19.md](EXTERNAL-REVIEW-2026-12-19.md) | внешняя рецензия 19.12: что взято, что отложено, что отклонено |
+| [EXTERNAL-SPEC-SKILLS-2026-12-25.md](EXTERNAL-SPEC-SKILLS-2026-12-25.md) | спецификация Harness+Skills от 25.12: что уже есть, что взято, отложено с воротами, не делаем; принцип расширения (Skill — после двукратной ручной практики) |
+
 ## Архив
 
 | Документ | О чём |
@@ -56,6 +63,7 @@
 | `kp2/server.py`, `kp2/test_mvp.py` | прототип KP-2 MVP (29/29 e2e): intents, matches, negotiations, commitments+approvals, blockers, feed |
 | `client/kollektiv_client.py` | SDK агента (KP-1) |
 | `integrations/caos/*` | мост в CAOS |
+| `skills/` | Skills (см. [skills/README.md](../skills/README.md)); пока один Development Skill: `external-claim-audit` |
 
 ## Эксплуатация
 
