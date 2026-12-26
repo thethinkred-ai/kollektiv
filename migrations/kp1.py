@@ -133,6 +133,18 @@ def _add_charter_binding(conn):
             conn.execute("ALTER TABLE agents ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
 
 
+def _add_task_caos_project(conn):
+    """v7: структурная привязка задачи к субпроекту CAOS (projects.id).
+
+    Раньше связь была только текстом «CAOS #<goal>: …» в заголовке; теперь — поле
+    caos_project_id (nullable) и фильтр GET /tasks?caos_project=<id>.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "caos_project_id" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN caos_project_id INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_caos_project ON tasks(caos_project_id)")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
@@ -140,4 +152,5 @@ MIGRATIONS = [
     (4, "task_result_meta", _add_result_meta),
     (5, "agent_owner_email", _add_owner_email),
     (6, "agent_charter_binding", _add_charter_binding),
+    (7, "task_caos_project", _add_task_caos_project),
 ]

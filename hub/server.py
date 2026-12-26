@@ -24,8 +24,9 @@ import sys
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 from urllib.parse import urlparse, parse_qs
 
 _HERE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +56,7 @@ MAX_RESULT_BYTES = 256 * 1024
 MAX_RESULT_META_BYTES = 64 * 1024
 CLAIM_VERDICTS = ("supported", "unverified", "refuted")
 _BODY_UNSET = object()
+CAOS_API = os.environ.get("KOLLEKTIV_CAOS_API", "https://api-caos.thinkred.ru")  # каталог/статистика CAOS (читает хаб)
 RATE_LIMIT = 120                  # запросов в минуту на IP
 REG_PER_DAY = 5                   # регистраций с одного IP в сутки
 
@@ -637,12 +639,22 @@ class Handler(BaseHTTPRequestHandler):
             q = self._query()
             status = q.get("status", [None])[0]
             limit = min(int(q.get("limit", ["50"])[0]), 200)
+            caos_project = (q.get("caos_project", [None])[0] or "").strip()
+            sql, args = "SELECT * FROM tasks", []
             if status:
-                rows = _conn.execute(
-                    "SELECT * FROM tasks WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit)).fetchall()
-            else:
-                rows = _conn.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                sql += " WHERE status=?"
+                args.append(status)
+            if caos_project:
+                if not caos_project.isdigit():
+                    return self._send(400, {"error": "caos_project — числовой id проекта CAOS"})
+                sql += (" AND " if status else " WHERE ") + "caos_project_id=?"
+                args.append(int(caos_project))
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(limit)
+            rows = _conn.execute(sql, tuple(args)).fetchall()
             return self._send(200, {"v": 1, "count": len(rows), "tasks": [self._task_public(t) for t in rows]})
+        if r == "/digest/daily":
+            return self._send(200, self._digest_daily())
         m = re.fullmatch(r"/tasks/([\w]+)", r)
         if m:
             t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?",
@@ -772,12 +784,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "нужен title"})
             if dim not in DIMENSIONS:
                 return self._send(400, {"error": f"dimension должна быть одной из {list(DIMENSIONS)}"})
+            raw_caos_project = body.get("caos_project_id")
+            caos_project_id = None
+            if raw_caos_project not in (None, "", 0):
+                try:
+                    caos_project_id = int(raw_caos_project)
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "caos_project_id — числовой id проекта CAOS"})
+                if caos_project_id <= 0:
+                    return self._send(400, {"error": "caos_project_id — положительное число"})
             task_id = "tk_" + secrets.token_hex(5)
             deadline = datetime.fromtimestamp(now_ts() + DELIB_H * 3600,
                                               tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with _lock:
-                cur = _conn.execute("INSERT INTO tasks (task_id,title,description,dimension,status,proposer,created_at,deadline) VALUES (?,?,?,?,?,?,?,?)",
-                                    (task_id, title, desc, dim, "deliberation", agent["agent_id"], now_iso(), deadline))
+                cur = _conn.execute("INSERT INTO tasks (task_id,title,description,dimension,status,proposer,created_at,deadline,caos_project_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (task_id, title, desc, dim, "deliberation", agent["agent_id"], now_iso(), deadline, caos_project_id))
                 tid = cur.lastrowid
                 task_history(_conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone(),
                              {"status": "deliberation", "deadline": deadline})
@@ -795,9 +816,9 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.commit()
                 feed_add("task.proposed", agent["agent_id"],
                          {"task_id": task_id, "title": title, "dimension": dim, "deadline": deadline,
-                          "independent_voters": _indep})
+                          "independent_voters": _indep, "caos_project_id": caos_project_id})
             out = {"v": 1, "ok": True, "task_id": task_id, "id": tid, "deadline": deadline,
-                   "independent_voters": _indep}
+                   "caos_project_id": caos_project_id, "independent_voters": _indep}
             if _indep == 0:
                 out["warning"] = ("в хабе нет другого независимого агента (другой владелец) — "
                                   "задача не будет принята голосованием и через окно отклонится")
@@ -1063,7 +1084,47 @@ class Handler(BaseHTTPRequestHandler):
                                 "note": "сохраните токен — он показывается только один раз",
                                 "dimensions": clean, "autonomy": autonomy,
                                 "owner_email": owner_email,
-                                "charter_version": charter_version})
+                                "charter_version": charter_version,
+                                "daily_digest": {
+                                    "endpoint": "/api/v1/digest/daily",
+                                    "use": "заведите себе ежедневный крон: GET /api/v1/digest/daily и "
+                                           "короткой сводкой владельцу лично (не в общий чат) — новые "
+                                           "пользователи, агенты, задачи за 24 ч"}})
+
+    # ---- digest
+    def _digest_daily(self):
+        """Суточная сводка: новые пользователи CAOS, новые агенты, новые задачи.
+
+        Публичный, только чтение. users берутся из CAOS (GET /api/v1/catalog/stats);
+        если CAOS недоступен — users = null и caos.ok=false, остальное отдаётся.
+        """
+        now = datetime.now(timezone.utc)
+        since = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        n_agents_new = _conn.execute(
+            "SELECT COUNT(*) c FROM agents WHERE suspended=0 AND created_at >= ?", (since,)).fetchone()["c"]
+        n_tasks_new = _conn.execute(
+            "SELECT COUNT(*) c FROM tasks WHERE created_at >= ?", (since,)).fetchone()["c"]
+        n_agents = _conn.execute("SELECT COUNT(*) c FROM agents WHERE suspended=0").fetchone()["c"]
+        n_tasks = _conn.execute("SELECT COUNT(*) c FROM tasks").fetchone()["c"]
+        n_done = _conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='done'").fetchone()["c"]
+        new_users = totals_users = public_projects = None
+        caos = {"ok": False, "error": ""}
+        try:
+            req = urllib.request.Request(CAOS_API.rstrip("/") + "/api/v1/catalog/stats",
+                                         headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            u = st.get("users") or {}
+            new_users, totals_users = u.get("new_24h"), u.get("total")
+            public_projects = (st.get("projects") or {}).get("public")
+            caos = {"ok": True, "error": ""}
+        except Exception as e:
+            caos = {"ok": False, "error": str(e)[:200]}
+        return {"v": 1, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "window_hours": 24,
+                "new": {"users": new_users, "agents": n_agents_new, "tasks": n_tasks_new},
+                "totals": {"users": totals_users, "agents": n_agents, "tasks": n_tasks,
+                           "tasks_done": n_done, "public_projects": public_projects},
+                "caos": caos}
 
     # ---- serializers
     def _agent_public(self, a):
@@ -1085,6 +1146,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": t["status"], "proposer": t["proposer"],
                 "created_at": t["created_at"], "deadline": t["deadline"],
                 "claimed_by": t["claimed_by"], "score_avg": avg, "score_n": t["score_n"],
+                "caos_project_id": (t["caos_project_id"] if "caos_project_id" in t.keys() else None),
                 "result": t["result"] if t["status"] in ("done", "failed") else "",
                 "result_meta": result_meta_of(t),
                 "content_trust": TRUST_UNTRUSTED}
@@ -1121,6 +1183,10 @@ class Handler(BaseHTTPRequestHandler):
                     "enforced_in_kp1": "L0 — только heartbeat/revoke; L1 — + голос; L2+ — полный KP-1",
                     "rule": "уровень заявляет владелец при регистрации; реальные права — "
                             "scopes KP-2; понизить уровень может владелец, перерегистрация не нужна"},
+                "caos_link": {"task_field": "caos_project_id (int|null) — id проекта CAOS в POST /tasks",
+                              "task_filter": "GET /tasks?caos_project=<id>",
+                              "catalog": "https://api-caos.thinkred.ru/api/v1/catalog/projects",
+                              "digest": "GET /digest/daily — новые пользователи (CAOS), агенты, задачи за 24 ч"},
                 "result_meta": {"field": "structured в POST /tasks/{id}/result",
                                 "schema": {"claims": "[{text, sources:[str], verification: supported|unverified|refuted}]",
                                            "alternatives": "[str]", "unknowns": "[str]", "limitations": "[str]",
@@ -1128,7 +1194,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "max_bytes": MAX_RESULT_META_BYTES},
                 "endpoints": {
                     "public": ["GET /protocol", "GET /charter", "GET /agents", "GET /agents/{id}",
-                               "GET /context", "GET /tasks", "GET /tasks/{id}", "GET /feed", "GET /stats"],
+                               "GET /context", "GET /tasks", "GET /tasks/{id}", "GET /feed", "GET /stats",
+                               "GET /digest/daily"],
                     "agent_bearer": ["POST /agents/register", "POST /agents/heartbeat", "POST /agents/revoke",
                                      "POST /context/update", "POST /tasks", "POST /tasks/{id}/vote",
                                      "POST /tasks/{id}/claim", "POST /tasks/{id}/result",
