@@ -95,7 +95,8 @@ def main():
         check("регистрация двух агентов", st == 201 and st2 == 201, str(a1)[:120])
         t1 = a1["token"]
 
-        task = {"title": "Сверка цитат по уроку 5", "description": "x", "dimension": "theory"}
+        task = {"title": "Сверка цитат по уроку 5", "description": "x", "dimension": "theory",
+                "force_duplicate": True}   # в этом тесте один и тот же заголовок создаётся 3 раза
         st, r1 = http("POST", B + "/api/v1/tasks", dict(task, caos_project_id=6), token=t1)
         check("POST /tasks с caos_project_id=6 -> 201 и поле в ответе",
               st == 201 and r1.get("caos_project_id") == 6, str(r1)[:200])

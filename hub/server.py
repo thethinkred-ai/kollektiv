@@ -146,14 +146,18 @@ DUP_THRESHOLD = 0.7
 
 
 def _norm_tokens(text):
-    """Токены текста для поиска дубликатов: нижний регистр, ё->е, только буквы/цифры, стемм 5."""
+    """Токены текста для поиска дубликатов: нижний регистр, ё->е, только буквы/цифры, стемм 5.
+
+    Числа (номера уроков, id) оставляем как есть, даже короткие: «урок 5» и «урок 6» — разное.
+    """
     s = str(text or "").lower().replace("ё", "е")
     s = re.sub(r"[^0-9a-zа-я]+", " ", s)
     out = set()
     for w in s.split():
-        if len(w) < 3 or w in _STOP_TOKENS:
-            continue
-        out.add(w[:5])
+        if w.isdigit():
+            out.add(w)
+        elif len(w) >= 3 and w not in _STOP_TOKENS:
+            out.add(w[:5])
     return out
 
 
@@ -167,6 +171,25 @@ def _token_overlap(a, b):
     return inter / min(len(a), len(b))
 
 
+def _duplicate_score(a, b):
+    """Счёт дубликата (0 = не дубликат): покрытие >= 0.7 при >= 3 общих токенах ИЛИ Jaccard >= 0.75.
+
+    Порог подобран так, чтобы «Курс «Наука логики» Гегеля» ловил «CAOS #13: Курс «Наука
+    логики» Гегеля — все 79 уроков», но не ловил «Задача со structured» / «Задача с кривым
+    structured» и «урок 5» / «урок 6».
+    """
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter < 2:
+        return 0.0
+    cover = inter / min(len(a), len(b))
+    jac = inter / len(a | b)
+    if (cover >= DUP_THRESHOLD and inter >= 3) or jac >= 0.75:
+        return max(cover, jac)
+    return 0.0
+
+
 def find_similar_tasks(title, description="", exclude_id=None, limit=5):
     """Похожие задачи в хабе (кроме rejected/failed): [(score, row), ...] по убыванию score."""
     probe_t = _norm_tokens(title)
@@ -176,9 +199,9 @@ def find_similar_tasks(title, description="", exclude_id=None, limit=5):
             "SELECT * FROM tasks WHERE status NOT IN ('rejected','failed') ORDER BY id").fetchall():
         if exclude_id is not None and t["id"] == exclude_id:
             continue
-        s = _token_overlap(probe_t, _norm_tokens(t["title"]))
-        if s < DUP_THRESHOLD and probe_d:
-            s = max(s, _token_overlap(probe_d, _norm_tokens(t["description"] + " " + t["title"])))
+        s = _duplicate_score(probe_t, _norm_tokens(t["title"]))
+        if not s and probe_d:
+            s = _duplicate_score(probe_d, _norm_tokens(t["description"] + " " + t["title"]))
         if s >= 0.4:
             out.append((s, t))
     out.sort(key=lambda x: -x[0])
