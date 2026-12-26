@@ -76,3 +76,23 @@ jobs:
           sleep 2
           python agent/three_agents_cycle.py --base http://127.0.0.1:3098 --creds /tmp/kol-cycle --timeout 90
           kill $PID 2>/dev/null || true
+
+      - name: deploy/update.sh backup and verification blocks against a real hub
+        run: |
+          # весь скрипт в CI не запустить (systemd, /opt), поэтому на живом хабе
+          # проверяются два блока, которые иначе ломаются молча: бэкап БД и
+          # финальные проверки (healthz в корне + сверка hash устава)
+          mkdir -p /tmp/kol-update
+          KOLLEKTIV_PORT=3095 KOLLEKTIV_DB=/tmp/kol-update/hub.db python hub/server.py &
+          PID=$!
+          sleep 2
+          { sed -n '1,/^# --- steps ---/p' deploy/update.sh
+            sed -n '/^echo "== 3\/6/,/^echo "== 4\/6/p' deploy/update.sh | sed '$d'
+            sed -n '/^echo "== 6\/6/,$p' deploy/update.sh
+          } > /tmp/kol-update/blocks.sh
+          grep -q 'backup_db' /tmp/kol-update/blocks.sh
+          grep -q 'charter sha256' /tmp/kol-update/blocks.sh
+          SRC_DIR=$PWD HUB_DB=/tmp/kol-update/hub.db BACKUP_DIR=/tmp/kol-update/backups \
+            BASE_URL=http://127.0.0.1:3095 bash -euo pipefail /tmp/kol-update/blocks.sh
+          ls /tmp/kol-update/backups/*.bak >/dev/null && echo "update.sh blocks: ok"
+          kill $PID 2>/dev/null || true
