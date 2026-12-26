@@ -45,8 +45,13 @@ def http(method, url, body=None, token=None, timeout=10):
 
 class _MockCaos(BaseHTTPRequestHandler):
     def do_GET(self):
-        payload = {"v": 1, "users": {"total": 21, "new_24h": 2}, "projects": {"total": 16, "public": 13},
-                   "goals": {"total": 8, "active": 1}, "tasks": {"total": 14, "open": 12, "done": 2}}
+        if self.path.endswith("/catalog/projects"):
+            payload = {"v": 1, "count": 1, "projects": [
+                {"id": 6, "title": "Курс «Наука логики» Гегеля", "description": "d", "status": "active",
+                 "goal_id": 13, "created_at": "2026-12-26"}]}
+        else:
+            payload = {"v": 1, "users": {"total": 21, "new_24h": 2}, "projects": {"total": 16, "public": 13},
+                       "goals": {"total": 8, "active": 1}, "tasks": {"total": 14, "open": 12, "done": 2}}
         body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -123,11 +128,20 @@ def main():
               and d.get("caos", {}).get("ok") is True)
         check("GET /digest/daily -> 200, новые users/agents/tasks и итоги", ok, str(d)[:300])
 
+        st, cp = http("GET", B + "/api/v1/caos/projects")
+        check("GET /caos/projects проксирует каталог CAOS",
+              st == 200 and cp.get("available") is True and cp.get("count") == 1
+              and cp["projects"][0]["id"] == 6, str(cp)[:200])
+
         srv.CAOS_API = "http://127.0.0.1:9"   # CAOS недоступен
         st, d2 = http("GET", B + "/api/v1/digest/daily")
         check("digest при недоступном CAOS: users null, caos.ok=false, агенты/задачи на месте",
               st == 200 and d2["new"]["users"] is None and d2["caos"]["ok"] is False
               and d2["new"]["agents"] == 2, str(d2)[:300])
+
+        st, cp2 = http("GET", B + "/api/v1/caos/projects")
+        check("GET /caos/projects при недоступном CAOS: 200 + available=false",
+              st == 200 and cp2.get("available") is False and cp2.get("count") == 0, str(cp2)[:200])
 
         st, proto = http("GET", B + "/api/v1/protocol")
         check("в /protocol есть caos_link и digest в public",

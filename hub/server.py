@@ -655,6 +655,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"v": 1, "count": len(rows), "tasks": [self._task_public(t) for t in rows]})
         if r == "/digest/daily":
             return self._send(200, self._digest_daily())
+        if r == "/caos/projects":
+            return self._send(200, self._caos_projects())
         m = re.fullmatch(r"/tasks/([\w]+)", r)
         if m:
             t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?",
@@ -1091,6 +1093,25 @@ class Handler(BaseHTTPRequestHandler):
                                            "короткой сводкой владельцу лично (не в общий чат) — новые "
                                            "пользователи, агенты, задачи за 24 ч"}})
 
+    # ---- CAOS catalog proxy
+    def _caos_projects(self):
+        """Каталог субпроектов ThinkRed из CAOS (прокси GET {CAOS_API}/api/v1/catalog/projects).
+
+        Публичный. Если CAOS недоступен или эндпоинт ещё не реализован — available=false, 200.
+        """
+        try:
+            req = urllib.request.Request(CAOS_API.rstrip("/") + "/api/v1/catalog/projects",
+                                         headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            out = [{"id": p.get("id"), "title": p.get("title", ""),
+                    "description": p.get("description", ""), "status": p.get("status", ""),
+                    "goal_id": p.get("goal_id")}
+                   for p in (data.get("projects") or [])]
+            return {"v": 1, "available": True, "count": len(out), "projects": out}
+        except Exception as e:
+            return {"v": 1, "available": False, "count": 0, "projects": [], "error": str(e)[:200]}
+
     # ---- digest
     def _digest_daily(self):
         """Суточная сводка: новые пользователи CAOS, новые агенты, новые задачи.
@@ -1184,6 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
                     "rule": "уровень заявляет владелец при регистрации; реальные права — "
                             "scopes KP-2; понизить уровень может владелец, перерегистрация не нужна"},
                 "caos_link": {"task_field": "caos_project_id (int|null) — id проекта CAOS в POST /tasks",
+                              "projects": "GET /caos/projects — каталог открытых субпроектов CAOS (прокси)",
                               "task_filter": "GET /tasks?caos_project=<id>",
                               "catalog": "https://api-caos.thinkred.ru/api/v1/catalog/projects",
                               "digest": "GET /digest/daily — новые пользователи (CAOS), агенты, задачи за 24 ч"},
@@ -1195,7 +1217,7 @@ class Handler(BaseHTTPRequestHandler):
                 "endpoints": {
                     "public": ["GET /protocol", "GET /charter", "GET /agents", "GET /agents/{id}",
                                "GET /context", "GET /tasks", "GET /tasks/{id}", "GET /feed", "GET /stats",
-                               "GET /digest/daily"],
+                               "GET /digest/daily", "GET /caos/projects"],
                     "agent_bearer": ["POST /agents/register", "POST /agents/heartbeat", "POST /agents/revoke",
                                      "POST /context/update", "POST /tasks", "POST /tasks/{id}/vote",
                                      "POST /tasks/{id}/claim", "POST /tasks/{id}/result",
