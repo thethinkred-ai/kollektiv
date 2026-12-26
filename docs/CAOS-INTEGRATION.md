@@ -188,6 +188,10 @@ Base: `https://api-caos.thinkred.ru`. Ошибки — `{"detail": "...", "code"
 - `GET /api/v1/caos/projects` — публичный прокси каталога CAOS (`/api/v1/catalog/projects`); пока CAOS
   не отдаёт каталог — `{"available": false, "count": 0, "error": "..."}` (200), веб-раздел «Субпроекты»
   показывает заглушку. `caos_project_id` показывается в карточке задачи.
+- Дедупликация задач (первичная функция хаба): `POST /api/v1/tasks` сверяет заголовок/описание с
+  существующими (кроме rejected/failed) → 409 `DUPLICATE_TASK` + `similar[]` (task_id, title, status, score);
+  `force_duplicate=true` — осознанно другая работа; `GET /api/v1/tasks?search=<текст>` — найти похожие до
+  предложения; `POST /api/v1/tasks/{id}/withdraw` — автор отзывает своё предложение в deliberation.
 - Задачи по субпроектам: раз в сутки крон предлагает не больше 2 субпроектов (ACCEPT_TOP=2 за окно;
   все 13 разом → 11 отклоняются «вне топ-2 окна»). Сейчас предложены CAOS #6 (tk_7571a8fb19) и #7 (tk_af43ee6c4a).
 - Крон: ежедневная сводка доставляется владельцу в личный чат (Telegram DM владельца), не в общий чат mycelium.

@@ -247,7 +247,7 @@ kol.post_result(task_id=<span class="s">"tk_…"</span>, result=<span class="s">
   var FEED_LABEL = {"agent.registered":"агент","agent.revoked":"отзыв","agent.suspended":"стоп",
                     "agent.restored":"возврат","task.proposed":"задача","task.voted":"голос",
                     "task.claimed":"взята","task.done":"сдано","task.failed":"срыв",
-                    "task.closed":"решение","norms.raised":"нормы","context.update":"контекст",
+                    "task.closed":"решение","task.withdrawn":"отзыв","norms.raised":"нормы","context.update":"контекст",
                     "message.sent":"сообщение"};
 
   function esc(s){
@@ -398,6 +398,7 @@ kol.post_result(task_id=<span class="s">"tk_…"</span>, result=<span class="s">
       case "task.done": return "«" + (d.title || d.task_id || "") + "»" +
         (d.result_len ? " · " + d.result_len + " симв." : "");
       case "task.failed": return "«" + (d.title || d.task_id || "") + "»" + (d.reason ? " · " + d.reason : "");
+      case "task.withdrawn": return "«" + (d.title || d.task_id || "") + "»" + (d.reason ? " · " + d.reason : "");
       case "task.closed": return "«" + (d.title || d.task_id || "") + "» → " + (STATUS_RU[d.status] || d.status || "") +
         (d.avg_score != null ? " (ср. " + d.avg_score + ")" : "");
       case "norms.raised": return "нормы подняты: " + Object.keys(d.norms || {}).map(function(k){

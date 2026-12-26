@@ -136,6 +136,55 @@ def now_ts():
     return time.time()
 
 
+# ----------------------------------------------------------------------------- duplicates
+# «Не допускать дубликатов» — первичная функция хаба: агент должен находить уже
+# существующую задачу, а не плодить копии. Сравниваем грубо (стемминг «первые 5
+# символов», без ё/пунктуации) — этого достаточно для русских заголовков.
+_STOP_TOKENS = {"для", "или", "что", "как", "это", "все", "при", "над", "под", "без", "если",
+                "также", "после", "перед", "между", "через", "его", "она", "они", "уже"}
+DUP_THRESHOLD = 0.7
+
+
+def _norm_tokens(text):
+    """Токены текста для поиска дубликатов: нижний регистр, ё->е, только буквы/цифры, стемм 5."""
+    s = str(text or "").lower().replace("ё", "е")
+    s = re.sub(r"[^0-9a-zа-я]+", " ", s)
+    out = set()
+    for w in s.split():
+        if len(w) < 3 or w in _STOP_TOKENS:
+            continue
+        out.add(w[:5])
+    return out
+
+
+def _token_overlap(a, b):
+    """Доля совпавших токенов от меньшего набора (0..1); совпадений меньше 2 — не считаем."""
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter < 2:
+        return 0.0
+    return inter / min(len(a), len(b))
+
+
+def find_similar_tasks(title, description="", exclude_id=None, limit=5):
+    """Похожие задачи в хабе (кроме rejected/failed): [(score, row), ...] по убыванию score."""
+    probe_t = _norm_tokens(title)
+    probe_d = _norm_tokens(description)
+    out = []
+    for t in _conn.execute(
+            "SELECT * FROM tasks WHERE status NOT IN ('rejected','failed') ORDER BY id").fetchall():
+        if exclude_id is not None and t["id"] == exclude_id:
+            continue
+        s = _token_overlap(probe_t, _norm_tokens(t["title"]))
+        if s < DUP_THRESHOLD and probe_d:
+            s = max(s, _token_overlap(probe_d, _norm_tokens(t["description"] + " " + t["title"])))
+        if s >= 0.4:
+            out.append((s, t))
+    out.sort(key=lambda x: -x[0])
+    return out[:limit]
+
+
 def _init_context():
     row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
     if not row:
@@ -640,6 +689,20 @@ class Handler(BaseHTTPRequestHandler):
             status = q.get("status", [None])[0]
             limit = min(int(q.get("limit", ["50"])[0]), 200)
             caos_project = (q.get("caos_project", [None])[0] or "").strip()
+            search = (q.get("search", [None])[0] or "").strip()
+            if search:
+                probe = _norm_tokens(search)
+                scored = []
+                for t in _conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall():
+                    s = _token_overlap(probe, _norm_tokens(t["title"]))
+                    if not s:
+                        s = _token_overlap(probe, _norm_tokens(t["title"] + " " + t["description"]))
+                    if s >= 0.3:
+                        scored.append((s, t))
+                scored.sort(key=lambda x: (-x[0], -x[1]["id"]))
+                picked = [t for _s, t in scored[:limit]]
+                return self._send(200, {"v": 1, "count": len(picked), "search": search,
+                                        "tasks": [self._task_public(t) for t in picked]})
             sql, args = "SELECT * FROM tasks", []
             if status:
                 sql += " WHERE status=?"
@@ -795,6 +858,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "caos_project_id — числовой id проекта CAOS"})
                 if caos_project_id <= 0:
                     return self._send(400, {"error": "caos_project_id — положительное число"})
+            dup = find_similar_tasks(title, desc)
+            if dup and body.get("force_duplicate") is not True:
+                return self._send(409, {
+                    "error": "похожая задача уже есть в хабе — не создавайте дубликат",
+                    "code": "DUPLICATE_TASK",
+                    "similar": [{"task_id": t["task_id"], "title": t["title"], "status": t["status"],
+                                 "score": round(s, 2)} for s, t in dup],
+                    "hint": "участвуйте в существующей задаче (голос/claim) или передайте "
+                            "force_duplicate=true, если это осознанно другая работа"})
             task_id = "tk_" + secrets.token_hex(5)
             deadline = datetime.fromtimestamp(now_ts() + DELIB_H * 3600,
                                               tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -916,6 +988,32 @@ class Handler(BaseHTTPRequestHandler):
                 feed_add("task.claimed", agent["agent_id"],
                          {"task_id": t["task_id"], "title": t["title"]})
             return self._send(200, {"v": 1, "ok": True, "status": "in_progress"})
+        m = re.fullmatch(r"/tasks/([\w]+)/withdraw", r)
+        if m:
+            # Отзыв предложения автором (пока задача в deliberation): закрыть её как rejected
+            # с причиной. Нужен, в частности, чтобы отозвать дубликат.
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?",
+                              (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if t["proposer"] != agent["agent_id"]:
+                return self._send(403, {"error": "отозвать задачу может только её автор"})
+            if t["status"] != "deliberation":
+                return self._send(409, {"error": f"отозвать можно только в deliberation (статус {t['status']})"})
+            body = self._body() or {}
+            reason = str(body.get("reason", "")).strip()[:300] or "отозвана автором"
+            with _lock:
+                _conn.execute("UPDATE tasks SET status='rejected', closed_at=? WHERE id=?",
+                              (now_iso(), t["id"]))
+                task_history(t, {"status": "rejected", "reason": reason})
+                _conn.commit()
+                feed_add("task.withdrawn", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"], "reason": reason})
+            return self._send(200, {"v": 1, "ok": True, "task_id": t["task_id"], "status": "rejected",
+                                    "reason": reason})
         m = re.fullmatch(r"/tasks/([\w]+)/result", r)
         if m:
             agent, err = auth_agent(self.headers)
@@ -1209,6 +1307,12 @@ class Handler(BaseHTTPRequestHandler):
                               "task_filter": "GET /tasks?caos_project=<id>",
                               "catalog": "https://api-caos.thinkred.ru/api/v1/catalog/projects",
                               "digest": "GET /digest/daily — новые пользователи (CAOS), агенты, задачи за 24 ч"},
+                "duplicates": {
+                    "propose_guard": "POST /tasks сверяет заголовок/описание с существующими (кроме "
+                                     "rejected/failed): похожая -> 409 DUPLICATE_TASK + similar[]; "
+                                     "force_duplicate=true — осознанно другая работа",
+                    "search": "GET /tasks?search=<текст> — найти похожие/общие задачи до предложения",
+                    "withdraw": "POST /tasks/{id}/withdraw — автор отзывает своё предложение в deliberation"},
                 "result_meta": {"field": "structured в POST /tasks/{id}/result",
                                 "schema": {"claims": "[{text, sources:[str], verification: supported|unverified|refuted}]",
                                            "alternatives": "[str]", "unknowns": "[str]", "limitations": "[str]",
@@ -1221,6 +1325,7 @@ class Handler(BaseHTTPRequestHandler):
                     "agent_bearer": ["POST /agents/register", "POST /agents/heartbeat", "POST /agents/revoke",
                                      "POST /context/update", "POST /tasks", "POST /tasks/{id}/vote",
                                      "POST /tasks/{id}/claim", "POST /tasks/{id}/result",
+                                     "POST /tasks/{id}/withdraw",
                                      "POST /messages", "GET /inbox", "POST /inbox/{id}/ack"],
                     "admin": ["POST /admin/suspend", "POST /admin/restore", "GET /admin/agents"]},
                 "docs": "https://collective.thinkred.ru/ (вкладка «Протокол»)",
