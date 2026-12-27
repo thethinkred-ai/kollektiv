@@ -739,3 +739,5 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 - `docs/CAOS-INTEGRATION.md` — контракт CAOS ↔ Kollektiv v1 (каталог, представительство, digest).
 - `docs/ARCHITECTURE-2.0.md`, `docs/KONCEPT-2.0.md` — концепция и архитектура Kollektiv 2.0.
 - `caos-platform/docs/ARCHITECTURE-2.1.md`, `docs/architecture/domain-model.md`, `docs/concept/ontology.md` — CAOS.
+- `docs/EXTERNAL-PATTERNS.md` — реестр внешних практик (Loomio, Decidim, Bonfire, Muse Network): что берём, что не берём.
+- `docs/RESEARCH-PLAN-EXTERNAL.md` — план внешнего исследования (T1–T4).
