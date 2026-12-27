@@ -150,7 +150,7 @@ config-submit-requirements, Automerge docs, Forgejo actions/Pull Requests, Nix r
 | 4 | T4: ActivityPub, AIPF — **сделано** | разделы в EXTERNAL-PATTERNS.md | не трогать 2.1 |
 | 5 | T5 (этап 3): GitHub PR, Gerrit, Automerge/CRDT, Forgejo, Nix — **сделано** | разделы в EXTERNAL-PATTERNS.md | не трогать 2.1 |
 | 6 | T6 (этап 4): SPIFFE/SPIRE, OpenFGA, OPA, Sigstore, TUF — **сделано** | разделы в EXTERNAL-PATTERNS.md | не трогать 2.1 |
-| 7 | **Сводка кандидатов** (30+) | один список: принять / отложить / отклонить | решение владельца по каждому |
+| 7 | Сводка кандидатов (34) — **сделано** → `EXTERNAL-CANDIDATES-SUMMARY.md` | A: принять (7) · B: бэклог (11) · C: отложить (16) · D: отклонено | решение владельца по группе A |
 
 После шага 6 — только то, что владелец утвердил, переносится в 2.1 отдельными решениями
 (нумерация продолжится после 1.19+, не смешиваясь с циклом 1.19–1.28).

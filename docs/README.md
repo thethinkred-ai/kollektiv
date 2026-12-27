@@ -35,6 +35,7 @@
 | [EXTERNAL-REVIEW-2026-12-19.md](EXTERNAL-REVIEW-2026-12-19.md) | внешняя рецензия 19.12: что взято, что отложено, что отклонено |
 | [EXTERNAL-PATTERNS.md](EXTERNAL-PATTERNS.md) | реестр внешних практик (Loomio, Muse Network): что берём, что не берём (28.12.2026) |
 | [RESEARCH-PLAN-EXTERNAL.md](RESEARCH-PLAN-EXTERNAL.md) | план внешнего исследования: организационная модель, агенты, федерация, обязательства (28.12.2026) |
+| [EXTERNAL-CANDIDATES-SUMMARY.md](EXTERNAL-CANDIDATES-SUMMARY.md) | сводка 34 кандидатов: принять / отложить / отклонить (28.12.2026) |
 | [EXTERNAL-SPEC-SKILLS-2026-12-25.md](EXTERNAL-SPEC-SKILLS-2026-12-25.md) | спецификация Harness+Skills от 25.12: что уже есть, что взято, отложено с воротами, не делаем; принцип расширения (Skill — после двукратной ручной практики) |
 
 ## Архив
