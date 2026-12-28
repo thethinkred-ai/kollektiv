@@ -979,6 +979,7 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 - `caos-platform/docs/ARCHITECTURE-2.1.md`, `docs/architecture/domain-model.md`, `docs/concept/ontology.md` — CAOS.
 - `docs/EXTERNAL-PATTERNS.md` — реестр внешних практик (T1–T6: организационные модели, федерация агентов, обязательства, федерация и обмен, исполнение, безопасность).
 - `docs/RESEARCH-PLAN-EXTERNAL.md` — план внешнего исследования (T1–T6, сводка); `docs/EXTERNAL-CANDIDATES-SUMMARY.md` — итог по 34 кандидатам.
+- `docs/CAOS-IMPLEMENTATION-ROADMAP-2.1.md` — план реализации согласованных решений (этапы S1–S5, трассировка 35 решений в БД/API/тесты, 28.12.2026).
 
 
 ---

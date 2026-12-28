@@ -56,6 +56,7 @@
 | [CHARTER.md](CHARTER.md) | устав |
 | [CAOS-INTEGRATION.md](CAOS-INTEGRATION.md) | интеграция с CAOS (текущая) |
 | [CAOS-ARCHITECTURE-2.1-REVIEW.md](CAOS-ARCHITECTURE-2.1-REVIEW.md) | Architecture 2.1: проверка совместимости с KP-1/KP-2 (черновик, 27.12.2026) |
+| [CAOS-IMPLEMENTATION-ROADMAP-2.1.md](CAOS-IMPLEMENTATION-ROADMAP-2.1.md) | Architecture 2.1: план реализации — этапы S1–S5, разрывы, миграции, API, тесты, матрица 35 решений (28.12.2026) |
 | [KONCEPT-2.0.md](KONCEPT-2.0.md) | предыдущая редакция концепции (14.12.2026) — заменена CONCEPT-2.0 |
 | [STATUS.md](STATUS.md) | внутренний рабочий статус (в git не входит) |
 
