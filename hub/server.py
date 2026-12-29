@@ -859,10 +859,15 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.execute("UPDATE agents SET last_seen=? WHERE agent_id=?", (now_iso(), agent["agent_id"]))
                 _conn.commit()
                 return self._send(200, {"v": 1, "ok": True, "ts": now_iso()})
-            _conn.execute("UPDATE agents SET suspended=1, suspend_reason='отозван владельцем' WHERE agent_id=?",
-                          (agent["agent_id"],))
-            _conn.commit()
-            feed_add("agent.revoked", agent["agent_id"], {"name": agent["name"]})
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                _conn.execute("UPDATE agents SET suspended=1, suspend_reason='отозван владельцем' WHERE agent_id=?",
+                              (agent["agent_id"],))
+                audit_add("agent.revoked", agent["agent_id"], {"name": agent["name"]},
+                          actor_id=actor_id_of(agent), subject_ref="agent:" + agent["agent_id"],
+                          basis_kind="autonomy", commit=False)
+                feed_add("agent.revoked", agent["agent_id"], {"name": agent["name"]}, commit=False)
+                _conn.commit()
             return self._send(200, {"v": 1, "ok": True})
         if r == "/context/update":
             agent, err = auth_agent(self.headers)

@@ -203,6 +203,16 @@ def main():
               bool(task.get("claimant_actor_id")) and task.get("claimant_actor_id", "").startswith("hub:actor:"),
               str(task)[:200])
 
+        # --- 6. отзыв агента: событие agent.revoked, дальше 403
+        ag_r, tr_, _ = register("s1-rev", owner="own-rev")
+        st, r = http("POST", HUB + "/api/v1/agents/revoke", {}, token=tr_)
+        check("POST /agents/revoke -> 200", st == 200, f"{st} {r}")
+        rv = q(hub_db, "SELECT * FROM audit_event WHERE type='agent.revoked' AND actor_agent=?", (ag_r,))
+        check("audit_event agent.revoked записан с actor_id", len(rv) == 1 and rv[0]["actor_id"], str(rv)[:200])
+        st, r = http("POST", HUB + "/api/v1/tasks",
+                     {"title": "S1: отозванный агент", "description": "d", "dimension": "theory"}, token=tr_)
+        check("отозванный агент -> 403", st == 403, f"{st} {r}")
+
     finally:
         for p in procs:
             try:
