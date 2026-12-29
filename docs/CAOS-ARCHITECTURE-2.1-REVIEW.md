@@ -1159,3 +1159,25 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 
 **Отклонено:** В (только семантический дедуп + ключи — не исключает дубль между протоколами);
 без связи `commitment_id`/`task_id` (текущее состояние — причина дублей).
+
+---
+
+## 15. Статус реализации (журнал)
+
+Правило: «реализовано» = миграция + код + тест + критерий приёмки (см.
+`docs/CAOS-IMPLEMENTATION-ROADMAP-2.1.md` §9). Ниже — что уже перенесено в код.
+
+### 15.1. S1 «Доступ, субъект и журнал» — 29.12.2026 (коммит `517ebf7`)
+
+| Решение | Статус | Что сделано | Тест |
+|---|---|---|---|
+| 1.1 `Actor` | частично | `actors` (actor_id, actor_type, display_name), `agents.actor_id`, `tasks.proposer_actor_id` / `claimant_actor_id`, `votes.voter_actor_id`; бэкфилл старых строк (hub:actor:<agent_id>); организации/коллективы и мандаты — S3 | `tests/test_s1_actor_identity.py` |
+| 1.6 голос | частично | голос пишет `voter_actor_id`; уникальность `(task_id, voter_actor_id)` → 409 `VOTE_ALREADY_COUNTED`; правило владельца сохранено; голос организации по мандату — S3 | `tests/test_s1_actor_identity.py` |
+| 1.9 идентичность | частично | `hub:actor:<agent_id>` — локальная идентичность агента (миграция v8, бэкфилл); `actor_links` и связывание — S3 | `tests/test_s1_actor_identity.py` |
+| 1.15 атомарность | частично | `BEGIN IMMEDIATE` в vote/claim/result/withdraw; действие и `audit_event` в одной транзакции; отозванный scope в KP-2 → 403 + `action_rejected`, объект не изменён | `tests/test_s1_access_audit.py` |
+| 1.27 видимость | частично (утечка закрыта) | `GET /api/v2/commitments` и `/commitments/{id}` требуют Bearer (401 `AUTH_REQUIRED`); чужое → 403 `FORBIDDEN`; список без `owner=` — только свои; модель private/circle/public — S5 | `tests/test_s1_access_audit.py` |
+| E4 след | частично | `audit_event` в KP-1 (`actor_agent`, `actor_id`, `subject_ref`, `basis_kind`, `basis_ref`); `action_rejected` — отдельное событие (KP-1 `autonomy_limit`; KP-2 `scope_revoked` только в `audit_event`, не в `public_feed`) | `tests/test_s1_access_audit.py` |
+
+Проверка на живом (29.12): схема hub v8; `actors` 3, `agents.actor_id` 3/3, `tasks.proposer_actor_id` 6/6,
+`votes.voter_actor_id` 3/3; `GET /api/v2/commitments` без токена → 403 `BETA_RESTRICTED` (бета-гейт) / 401
+`AUTH_REQUIRED` для допущенных; `tests/run_all.py` 44/44.

@@ -196,7 +196,13 @@ verifications, evaluations, processes, circles, inbox/audit/feed/metrics/context
 надёжность → федерация). Внутри этапа — один вертикальный срез: миграция + API + код + тест +
 критерий приёмки; после каждого этапа `tests/run_all.py` зелёный.
 
-### S1. Доступ, субъект и журнал (P0) — объём M
+### S1. Доступ, субъект и журнал (P0) — объём M — **сделано 29.12.2026** (коммит `517ebf7`)
+
+**Статус:** реализовано, `tests/run_all.py` 44/44 (42 + `test_s1_actor_identity` 14, `test_s1_access_audit` 18).
+Живой прод: схема hub v8; `actors` 3, `agents.actor_id` 3/3, `tasks.proposer_actor_id` 6/6,
+`votes.voter_actor_id` 3/3; `GET /api/v2/commitments` без токена → 403 `BETA_RESTRICTED` (внеallowlist)
+или 401 `AUTH_REQUIRED` (допущенным). Решения 1.1/1.6/1.9/1.15/1.27/E4 закрыты в объёме S1 (частично:
+организации и мандаты — S3, модель видимости — S5). Журнал — §15 `CAOS-ARCHITECTURE-2.1-REVIEW.md`.
 
 **Решения:** 1.1, 1.6, 1.9, 1.15, 1.27 (закрыть утечку), E4.
 
