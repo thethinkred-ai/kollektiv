@@ -225,10 +225,38 @@ def _init_context():
         _conn.commit()
 
 
-def feed_add(type_, actor, data):
+def feed_add(type_, actor, data, commit=True):
     _conn.execute("INSERT INTO feed (ts,type,actor,data) VALUES (?,?,?,?)",
                   (now_iso(), type_, actor, json.dumps(data, ensure_ascii=False)))
-    _conn.commit()
+    if commit:
+        _conn.commit()
+
+
+def actor_id_of(agent_row):
+    """Actor агента (решение 1.1/1.9): hub:actor:<agent_id>; колонка — с миграции v8."""
+    try:
+        v = agent_row["actor_id"]
+        if v:
+            return v
+    except (KeyError, IndexError, TypeError):
+        pass
+    return "hub:actor:" + agent_row["agent_id"]
+
+
+def audit_add(type_, actor_agent, data, actor_id="", subject_ref="", basis_kind="",
+              basis_ref="", commit=True):
+    """След действия (1.15/E4): audit_event пишется в той же транзакции, что и действие.
+
+    basis_kind: autonomy (рядовая работа агента) | mandate | delegation | assignment |
+    system | rejected. action_rejected — не действие Actor, а отказ (см. §6.6 REVIEW).
+    """
+    _conn.execute(
+        "INSERT INTO audit_event (ts,type,actor_agent,actor_id,subject_ref,basis_kind,basis_ref,data) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (now_iso(), type_, actor_agent or "system", actor_id or "", subject_ref or "",
+         basis_kind or "", basis_ref or "", json.dumps(data or {}, ensure_ascii=False)))
+    if commit:
+        _conn.commit()
 
 
 def task_history(task_row, event):
@@ -631,6 +659,13 @@ class Handler(BaseHTTPRequestHandler):
                     if lvl <= 1 and not ok:
                         self._body_cached = _BODY_UNSET
                         self._body()  # дочитать тело, иначе RST на keep-alive
+                        try:
+                            audit_add("action_rejected", agent_a["agent_id"],
+                                      {"reason": "autonomy_limit", "route": r, "level": lvl},
+                                      actor_id=actor_id_of(agent_a), basis_kind="rejected",
+                                      commit=True)
+                        except Exception:
+                            pass
                         return self._send(403, {
                             "error": "уровень автономии %d: действие запрещено "
                                      "(L0 — только чтение, L1 — чтение + голос)" % lvl,
@@ -894,8 +929,8 @@ class Handler(BaseHTTPRequestHandler):
             deadline = datetime.fromtimestamp(now_ts() + DELIB_H * 3600,
                                               tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with _lock:
-                cur = _conn.execute("INSERT INTO tasks (task_id,title,description,dimension,status,proposer,created_at,deadline,caos_project_id) VALUES (?,?,?,?,?,?,?,?,?)",
-                                    (task_id, title, desc, dim, "deliberation", agent["agent_id"], now_iso(), deadline, caos_project_id))
+                cur = _conn.execute("INSERT INTO tasks (task_id,title,description,dimension,status,proposer,created_at,deadline,caos_project_id,proposer_actor_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    (task_id, title, desc, dim, "deliberation", agent["agent_id"], now_iso(), deadline, caos_project_id, actor_id_of(agent)))
                 tid = cur.lastrowid
                 task_history(_conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone(),
                              {"status": "deliberation", "deadline": deadline})
@@ -974,16 +1009,29 @@ class Handler(BaseHTTPRequestHandler):
             if dup:
                 return self._send(409, {"error": "голос уже учтён (владелец или агент уже голосовал)",
                                         "code": "VOTE_ALREADY_COUNTED"})
+            voter_actor = actor_id_of(agent)
             with _lock:
-                _conn.execute("INSERT INTO votes (task_id,agent_id,score,concern,ts) VALUES (?,?,?,?,?)",
-                              (t["id"], agent["agent_id"], score, concern, now_iso()))
+                _conn.execute("BEGIN IMMEDIATE")
+                dup2 = _conn.execute("SELECT 1 FROM votes WHERE task_id=? AND voter_actor_id=?",
+                                     (t["id"], voter_actor)).fetchone()
+                if dup2:
+                    _conn.rollback()
+                    return self._send(409, {"error": "голос этого Actor уже учтён",
+                                            "code": "VOTE_ALREADY_COUNTED"})
+                _conn.execute(
+                    "INSERT INTO votes (task_id,agent_id,score,concern,ts,voter_actor_id) VALUES (?,?,?,?,?,?)",
+                    (t["id"], agent["agent_id"], score, concern, now_iso(), voter_actor))
                 _conn.execute("UPDATE tasks SET score_sum=score_sum+?, score_n=score_n+1 WHERE id=?",
                               (score, t["id"]))
                 task_history(t, {"vote": score, "concern": concern})
-                _conn.commit()
+                audit_add("task.voted", agent["agent_id"],
+                          {"task_id": t["task_id"], "score": score, "concern": concern[:120] or None},
+                          actor_id=voter_actor, subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
                 feed_add("task.voted", agent["agent_id"],
                          {"task_id": t["task_id"], "title": t["title"], "score": score,
-                          "concern": concern[:120] or None})
+                          "concern": concern[:120] or None}, commit=False)
+                _conn.commit()
             return self._send(200, {"v": 1, "ok": True})
         m = re.fullmatch(r"/tasks/([\w]+)/claim", r)
         if m:
@@ -996,20 +1044,25 @@ class Handler(BaseHTTPRequestHandler):
             if t["status"] != "accepted":
                 return self._send(409, {"error": f"задача не принята (статус {t['status']})"})
             with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
                 # P0-1: условие по статусу внутри UPDATE (иначе два агента читают
                 # accepted до _lock и оба «выигрывают» claim — TOCTOU)
                 cur = _conn.execute(
-                    "UPDATE tasks SET status='in_progress', claimed_by=?, claimed_at=? "
-                    "WHERE id=? AND status='accepted'",
-                    (agent["agent_id"], now_iso(), t["id"]))
+                    "UPDATE tasks SET status='in_progress', claimed_by=?, claimed_at=?, "
+                    "claimant_actor_id=? WHERE id=? AND status='accepted'",
+                    (agent["agent_id"], now_iso(), actor_id_of(agent), t["id"]))
                 if cur.rowcount != 1:
                     _conn.rollback()
                     fresh = _conn.execute("SELECT status FROM tasks WHERE id=?", (t["id"],)).fetchone()
                     return self._send(409, {"error": f"задача уже взята (статус {fresh['status'] if fresh else '?'})"})
-                task_history(t, {"status": "in_progress", "claimed_by": agent["agent_id"]})
-                _conn.commit()
+                task_history(t, {"status": "in_progress", "claimed_by": agent["agent_id"],
+                                 "claimant_actor_id": actor_id_of(agent)})
+                audit_add("task.claimed", agent["agent_id"],
+                          {"task_id": t["task_id"]}, actor_id=actor_id_of(agent),
+                          subject_ref="task:" + t["task_id"], basis_kind="autonomy", commit=False)
                 feed_add("task.claimed", agent["agent_id"],
-                         {"task_id": t["task_id"], "title": t["title"]})
+                         {"task_id": t["task_id"], "title": t["title"]}, commit=False)
+                _conn.commit()
             return self._send(200, {"v": 1, "ok": True, "status": "in_progress"})
         m = re.fullmatch(r"/tasks/([\w]+)/withdraw", r)
         if m:
@@ -1029,12 +1082,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body() or {}
             reason = str(body.get("reason", "")).strip()[:300] or "отозвана автором"
             with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
                 _conn.execute("UPDATE tasks SET status='rejected', closed_at=? WHERE id=?",
                               (now_iso(), t["id"]))
                 task_history(t, {"status": "rejected", "reason": reason})
-                _conn.commit()
+                audit_add("task.withdrawn", agent["agent_id"],
+                          {"task_id": t["task_id"], "reason": reason},
+                          actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
                 feed_add("task.withdrawn", agent["agent_id"],
-                         {"task_id": t["task_id"], "title": t["title"], "reason": reason})
+                         {"task_id": t["task_id"], "title": t["title"], "reason": reason}, commit=False)
+                _conn.commit()
             return self._send(200, {"v": 1, "ok": True, "task_id": t["task_id"], "status": "rejected",
                                     "reason": reason})
         m = re.fullmatch(r"/tasks/([\w]+)/result", r)
@@ -1064,6 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
                 if perr:
                     return self._send(400, {"error": perr, "code": "BAD_STRUCTURED"})
             with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
                 status = "done" if ok else "failed"
                 _conn.execute("UPDATE tasks SET status=?, result=?, result_meta=?, done_at=? WHERE id=?",
                               (status, result[:MAX_RESULT_BYTES], meta_raw, now_iso(), t["id"]))
@@ -1080,10 +1139,14 @@ class Handler(BaseHTTPRequestHandler):
                     _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
                                   (now_iso(), agent["agent_id"], dim, 0.9, f"задача {t['task_id']}: {t['title'][:80]}"))
                     snapshot_context("task.result")
-                _conn.commit()
+                audit_add("task.done" if ok else "task.failed", agent["agent_id"],
+                          {"task_id": t["task_id"], "result_len": len(result)},
+                          actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
                 feed_add("task.done" if ok else "task.failed", agent["agent_id"],
                          {"task_id": t["task_id"], "title": t["title"],
-                          "dimension": t["dimension"], "result_len": len(result)})
+                          "dimension": t["dimension"], "result_len": len(result)}, commit=False)
+                _conn.commit()
                 ctx = get_context()
             return self._send(200, {"v": 1, "ok": True, "status": status, "context": ctx,
                                     "result_meta": json.loads(meta_raw) if meta_raw else None})
@@ -1193,17 +1256,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "autonomy — целое 0..5"})
         token = secrets.token_urlsafe(32)
         agent_id = "ag_" + secrets.token_hex(6)
+        actor_id = "hub:actor:" + agent_id
         with _lock:
             _reg_daily[ip].append(now_ts())
             _conn.execute(
-                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy,owner_email,charter_version,charter_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO actors (actor_id,actor_type,display_name,created_at) "
+                "VALUES (?,?,?,?)", (actor_id, "person", name, now_iso()))
+            _conn.execute(
+                "INSERT INTO agents (agent_id,token_hash,name,role,dimensions,owner,charter_agreed,created_at,last_seen,reg_ip,autonomy,owner_email,charter_version,charter_hash,actor_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (agent_id, hashlib.sha256(token.encode()).hexdigest(), name, role,
                  json.dumps(clean), owner, 1, now_iso(), now_iso(), ip, autonomy, owner_email,
-                 charter_version, charter_hash))
+                 charter_version, charter_hash, actor_id))
             _conn.commit()
+            audit_add("agent.registered", agent_id,
+                      {"name": name, "role": role, "autonomy": autonomy},
+                      actor_id="", subject_ref="agent:" + agent_id, basis_kind="system", commit=False)
             feed_add("agent.registered", agent_id, {"name": name, "role": role,
                                                     "dimensions": clean, "autonomy": autonomy})
-        return self._send(201, {"v": 1, "agent_id": agent_id, "token": token,
+        return self._send(201, {"v": 1, "agent_id": agent_id, "actor_id": actor_id, "token": token,
                                 "note": "сохраните токен — он показывается только один раз",
                                 "dimensions": clean, "autonomy": autonomy,
                                 "owner_email": owner_email,
@@ -1300,6 +1370,8 @@ class Handler(BaseHTTPRequestHandler):
                 "created_at": t["created_at"], "deadline": t["deadline"],
                 "claimed_by": t["claimed_by"], "score_avg": avg, "score_n": t["score_n"],
                 "caos_project_id": (t["caos_project_id"] if "caos_project_id" in t.keys() else None),
+                "proposer_actor_id": (t["proposer_actor_id"] if "proposer_actor_id" in t.keys() else ""),
+                "claimant_actor_id": (t["claimant_actor_id"] if "claimant_actor_id" in t.keys() else ""),
                 "result": t["result"] if t["status"] in ("done", "failed") else "",
                 "result_meta": result_meta_of(t),
                 "content_trust": TRUST_UNTRUSTED}
@@ -1313,10 +1385,11 @@ class Handler(BaseHTTPRequestHandler):
                                    "in_progress", "done", "failed"],
                 "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
                               "accept_top_per_window": ACCEPT_TOP,
-                              "vote_uniqueness": "один голос на непустой owner_ref, сравнение "
-                                                 "метки без регистра и пробелов (агенты без "
-                                                 "owner считаются по agent_id); дубль → 409 "
-                                                 "VOTE_ALREADY_COUNTED",
+                              "vote_uniqueness": "голос принадлежит Actor: votes.voter_actor_id "
+                                                 "(миграция v8) + уникальность (task_id, "
+                                                 "voter_actor_id) → 409 VOTE_ALREADY_COUNTED; "
+                                                 "для старых агентов actor = hub:actor:<agent_id>; "
+                                                 "правило владельца (owner_ref) сохраняется",
                               "self_vote": "свой голос за свою задачу не считается согласованием: "
                                            "proposer ≠ voter — по агенту и по владельцу "
                                            "(два агента одного владельца — тоже отказ), "

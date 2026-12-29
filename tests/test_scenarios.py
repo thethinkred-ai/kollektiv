@@ -156,7 +156,7 @@ def main():
         aid2 = r["approval_id"]
         st, r = http("POST", KP2 + f"/api/v2/approvals/{aid2}/answer", {"answer": "decline"}, token=tb)
         check("S2: decline -> 200", st == 200, str(r))
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid2}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid2}", token=ta)
         check("S2: commitment declined", c["commitment"].get("status") == "declined", str(c)[:160])
         st, r = http("POST", KP2 + f"/api/v2/commitments/{cid2}/activate", {}, token=ta)
         check("S2: activate declined -> 409 APPROVAL_REQUIRED", st == 409 and r.get("code") == "APPROVAL_REQUIRED", f"{st} {r}")

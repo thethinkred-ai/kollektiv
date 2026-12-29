@@ -337,6 +337,21 @@ def feed_add(type_, actor, data, on_behalf_of="", layer="kollektiv"):
     _conn.commit()
 
 
+def audit_rejected(agent_id, reason, **fields):
+    """Отклонённая попытка (S1, решение E4): пишется в audit_event, не в public_feed.
+
+    Это не действие Actor: объект не меняется, в публичную ленту событие не идёт.
+    """
+    d = {"reason": reason}
+    d.update(fields)
+    _conn.execute(
+        "INSERT INTO audit_event (ts, type, actor_agent, on_behalf_of, subject_ref, layer, "
+        "correlation_id, request_id, data) VALUES (?, 'action_rejected', ?, '', '', 'kollektiv', ?, ?, ?)",
+        (now_iso(), agent_id, cur_request_id(), cur_request_id(),
+         json.dumps(d, ensure_ascii=False)))
+    _conn.commit()
+
+
 # --------------------------------------------------------------------- verification / evaluation (P2-5)
 _VERIFY_SUBJECTS = {"commitment": ("commitments", "commitment_id", "owner_agent_id"),
                     "intent": ("intents", "intent_id", "agent_id"),
@@ -1986,19 +2001,36 @@ class Handler(BaseHTTPRequestHandler):
                                {"ETag": '"%d"' % row_version(row)})
 
         if r == "/commitments":
+            # S1 (1.27): список — только с токеном; без owner-фильтра — только свои.
+            ag = self._agent()
+            if ag is None:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
             q = self._query()
             owner = q.get("owner", [None])[0]
             if owner:
-                rows = _conn.execute("SELECT * FROM commitments WHERE owner_ref=? ORDER BY id DESC LIMIT 200", (owner,)).fetchall()
+                own = (ag["owner"] or "").strip().lower()
+                if owner.strip().lower() != own and owner != ag["agent_id"]:
+                    return self._err(403, "FORBIDDEN", "чужой owner: список доступен только свой")
+                rows = _conn.execute("SELECT * FROM commitments WHERE owner_ref=? ORDER BY id DESC LIMIT 200",
+                                     (owner,)).fetchall()
             else:
-                rows = _conn.execute("SELECT * FROM commitments ORDER BY id DESC LIMIT 200").fetchall()
+                rows = _conn.execute("SELECT * FROM commitments WHERE owner_agent_id=? ORDER BY id DESC LIMIT 200",
+                                     (ag["agent_id"],)).fetchall()
             return self._send(200, {"v": 2, "count": len(rows), "commitments": [commitment_public(c) for c in rows]})
 
         m = re.fullmatch(r"/commitments/([\w]+)", r)
         if m:
+            ag = self._agent()
+            if ag is None:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
             row = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
             if not row:
                 return self._err(404, "NOT_FOUND", "commitment не найден")
+            if row["owner_agent_id"] != ag["agent_id"]:
+                own = (ag["owner"] or "").strip().lower()
+                ref = (row["owner_ref"] or "").strip().lower()
+                if not (own and ref and own == ref):
+                    return self._err(403, "FORBIDDEN", "чужое обязательство")
             return self._send(200, {"v": 2, "commitment": commitment_public(row)},
                               {"ETag": '"%d"' % row_version(row)})
 
@@ -2057,6 +2089,11 @@ class Handler(BaseHTTPRequestHandler):
         if ag:
             _required = scope_for_post(r)
             if _required and not agent_has_scope(ag["agent_id"], _required):
+                try:
+                    audit_rejected(ag["agent_id"], "scope_revoked", scope=_required,
+                                   route=r, method="POST")
+                except Exception:
+                    pass
                 return self._err(403, "SCOPE_REQUIRED", "нужен scope: %s" % _required)
 
         # ---- inbox ack

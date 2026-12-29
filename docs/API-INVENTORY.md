@@ -163,7 +163,7 @@ circle — только член круга; private/draft — владелец)
 | `/api/v2/intents/{id}/matches` | кандидаты (эвристика; только владелец) |
 | `/api/v2/matches`, `/api/v2/matches/{id}` | совпадения |
 | `/api/v2/negotiations/{id}` | согласование + draft (proposals) |
-| `/api/v2/commitments?owner=`, `/api/v2/commitments/{id}` | обязательства |
+| `/api/v2/commitments?owner=`, `/api/v2/commitments/{id}` | обязательства; **с 29.12 (S1): только с Bearer** (без токена 401 `AUTH_REQUIRED`; чужое 403; без `owner=` — только свои; `owner=` — только свой) |
 | `/api/v2/approvals/{id}` | запрос подтверждения (без кода) |
 | `/api/v2/blockers`, `/api/v2/blockers/{id}` | препятствия (+ resolutions) |
 

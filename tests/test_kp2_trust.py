@@ -114,7 +114,7 @@ def main():
         # ---- commitment
         st, r = http("POST", KP2 + "/api/v2/commitments", {"text": "Сделать X", "due": "2027-01-01T00:00:00Z"}, token=ta)
         cid = r.get("commitment_id")
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}", token=ta)
         check("commitment: content_trust", st == 200 and (c.get("commitment") or {}).get("content_trust") == TRUST, str(c)[:200])
 
         # ---- approval (request-approval -> GET approval)

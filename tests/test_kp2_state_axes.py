@@ -167,7 +167,7 @@ def main():
                      {"text": "Сделать обзор", "negotiation_id": nid, "basis": "договорились в ng",
                       "due": "2027-01-01T00:00:00Z"}, token=ta)
         cid = r["commitment_id"]
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}", token=ta)
         cst = c["commitment"].get("state") or {}
         check("commitment: scope=negotiation:<id>, basis, authority=agent:A",
               cst.get("scope") == "negotiation:" + nid and cst.get("basis") == "договорились в ng"
@@ -177,16 +177,16 @@ def main():
 
         st, r = http("POST", KP2 + f"/api/v2/commitments/{cid}/request-approval", {}, token=ta)
         aid, code = r["approval_id"], r["code"]
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}", token=ta)
         check("commitment awaiting_approval: actionability=[answer-approval]",
               c["commitment"]["state"].get("actionability") == ["answer-approval"], str(c["commitment"]["state"])[:200])
         http("POST", KP2 + f"/api/v2/approvals/{aid}/answer", {"answer": "approve", "code": code}, token=tb)
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}", token=ta)
         check("commitment approved: immutable, actionability=[activate]",
               c["commitment"]["state"].get("mutability") == "immutable"
               and c["commitment"]["state"].get("actionability") == ["activate"], str(c["commitment"]["state"])[:200])
         st, r = http("POST", KP2 + f"/api/v2/commitments/{cid}/activate", {}, token=ta)
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid}", token=ta)
         check("commitment active: scope есть -> активирован, actionability=[], compensable",
               st == 200 and c["commitment"]["status"] == "active"
               and c["commitment"]["state"].get("actionability") == []
@@ -195,7 +195,7 @@ def main():
         # ---- 5. критерий: без области активировать нельзя
         st, r = http("POST", KP2 + "/api/v2/commitments", {"text": "Без области", "due": "2027-01-01T00:00:00Z"}, token=ta)
         cid2 = r["commitment_id"]
-        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid2}")
+        st, c = http("GET", KP2 + f"/api/v2/commitments/{cid2}", token=ta)
         check("commitment без negotiation_id: scope пустой", c["commitment"]["state"].get("scope") == "", str(c["commitment"]["state"])[:200])
         st, r = http("POST", KP2 + f"/api/v2/commitments/{cid2}/request-approval", {}, token=ta)
         aid2, code2 = r["approval_id"], r["code"]

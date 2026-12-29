@@ -117,7 +117,7 @@ def main():
         check("неизвестный intent -> 404 NOT_FOUND", exp(st, r, "NOT_FOUND", 404), f"{st} {r}")
         st, r = http("GET", KP2 + "/api/v2/matches/mt_missing")
         check("неизвестный match -> 404", exp(st, r, "NOT_FOUND", 404), f"{st} {r}")
-        st, r = http("GET", KP2 + "/api/v2/commitments/cm_missing")
+        st, r = http("GET", KP2 + "/api/v2/commitments/cm_missing", token=ta)
         check("неизвестный commitment -> 404", exp(st, r, "NOT_FOUND", 404), f"{st} {r}")
         st, r = http("GET", KP2 + "/api/v2/blockers/bl_missing")
         check("неизвестный blocker -> 404", exp(st, r, "NOT_FOUND", 404), f"{st} {r}")
@@ -238,7 +238,7 @@ def main():
             time.sleep(0.5)
         check("таймаут: approval answer=decline (confirmed_via=timeout)",
               ans is not None and ans.get("answer") == "decline" and ans.get("confirmed_via") == "timeout", str(ans)[:220])
-        st, c2 = http("GET", KP2 + f"/api/v2/commitments/{cid2}")
+        st, c2 = http("GET", KP2 + f"/api/v2/commitments/{cid2}", token=ta)
         check("таймаут: commitment status=declined", st == 200 and c2["commitment"].get("status") == "declined", str(c2)[:200])
         st, r = http("POST", KP2 + f"/api/v2/commitments/{cid2}/activate", {}, token=ta)
         check("после таймаута activate -> 409 APPROVAL_REQUIRED", exp(st, r, "APPROVAL_REQUIRED", 409), f"{st} {r}")

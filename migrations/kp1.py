@@ -145,6 +145,50 @@ def _add_task_caos_project(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_caos_project ON tasks(caos_project_id)")
 
 
+def _add_actors_audit(conn):
+    """v8 (S1): Actor/actor_id, голос от Actor, журнал действий audit_event.
+
+    1.1/1.9: actors (person|collective|organization|federation), hub:actor:<agent_id>;
+    1.6: votes.voter_actor_id + уникальность (task_id, voter_actor_id);
+    1.15/E4: audit_event (actor_agent, actor_id, subject_ref, basis_kind, basis_ref, data).
+    Старые записи получают actor по агенту — без потери данных.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS actors ("
+        "actor_id TEXT PRIMARY KEY, actor_type TEXT NOT NULL DEFAULT 'person', "
+        "display_name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS audit_event ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, type TEXT NOT NULL, "
+        "actor_agent TEXT DEFAULT 'system', actor_id TEXT DEFAULT '', "
+        "subject_ref TEXT DEFAULT '', basis_kind TEXT DEFAULT '', basis_ref TEXT DEFAULT '', "
+        "request_id TEXT DEFAULT '', data TEXT DEFAULT '{}')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_type_ts ON audit_event(type, ts)")
+    acols = {r[1] for r in conn.execute("PRAGMA table_info(agents)")}
+    if "actor_id" not in acols:
+        conn.execute("ALTER TABLE agents ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''")
+    tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    for col in ("proposer_actor_id", "claimant_actor_id"):
+        if col not in tcols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+    vcols = {r[1] for r in conn.execute("PRAGMA table_info(votes)")}
+    if "voter_actor_id" not in vcols:
+        conn.execute("ALTER TABLE votes ADD COLUMN voter_actor_id TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_votes_task_voter "
+                 "ON votes(task_id, voter_actor_id) WHERE voter_actor_id != ''")
+    for ag in conn.execute("SELECT agent_id, name, created_at FROM agents").fetchall():
+        aid = "hub:actor:" + ag[0]
+        conn.execute("INSERT OR IGNORE INTO actors (actor_id, actor_type, display_name, created_at) "
+                     "VALUES (?, 'person', ?, ?)", (aid, ag[1] or "", ag[2] or ""))
+        conn.execute("UPDATE agents SET actor_id=? WHERE agent_id=? AND actor_id=''", (aid, ag[0]))
+    conn.execute("UPDATE tasks SET proposer_actor_id = (SELECT actor_id FROM agents a WHERE "
+                 "a.agent_id = tasks.proposer) WHERE proposer_actor_id=''")
+    conn.execute("UPDATE tasks SET claimant_actor_id = (SELECT actor_id FROM agents a WHERE "
+                 "a.agent_id = tasks.claimed_by) WHERE claimant_actor_id='' AND claimed_by IS NOT NULL")
+    conn.execute("UPDATE votes SET voter_actor_id = (SELECT actor_id FROM agents a WHERE "
+                 "a.agent_id = votes.agent_id) WHERE voter_actor_id=''")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
@@ -153,4 +197,5 @@ MIGRATIONS = [
     (5, "agent_owner_email", _add_owner_email),
     (6, "agent_charter_binding", _add_charter_binding),
     (7, "task_caos_project", _add_task_caos_project),
+    (8, "actors_audit", _add_actors_audit),
 ]

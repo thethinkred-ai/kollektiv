@@ -35,6 +35,8 @@ ORDER = [
     "test_kp1_result_meta.py",
     "test_kp1_caos_link.py",
     "test_kp1_duplicates.py",
+    "test_s1_actor_identity.py",
+    "test_s1_access_audit.py",
     "test_kp2_audit.py",
     "test_kp2_autonomy.py",
     "test_kp2_beta.py",

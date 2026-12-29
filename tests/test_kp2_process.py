@@ -156,7 +156,7 @@ def main():
         st, r = http("POST", KP2 + "/api/v2/commitments", {"text": "Сделать обзор", "negotiation_id": nid,
                                                            "due": "2027-03-01T00:00:00Z"}, token=ta)
         c1 = r["commitment_id"]
-        st, cbefore = http("GET", KP2 + f"/api/v2/commitments/{c1}")
+        st, cbefore = http("GET", KP2 + f"/api/v2/commitments/{c1}", token=ta)
         created_before = cbefore["commitment"]["created_at"]
 
         # ---- 4. права/валидация передачи
@@ -172,12 +172,12 @@ def main():
         c2 = r.get("commitment_id")
         check("A передаёт c1 -> B: 200, new commitment_id", st == 200 and r.get("from_commitment_id") == c1
               and c2 and c2 != c1 and r.get("status") == "proposed", f"{st} {r}")
-        st, old = http("GET", KP2 + f"/api/v2/commitments/{c1}")
+        st, old = http("GET", KP2 + f"/api/v2/commitments/{c1}", token=ta)
         oc = old["commitment"]
         check("история не изменена: старая запись на месте, status=transferred, created_at тот же, version+1",
               st == 200 and oc["status"] == "transferred" and oc["created_at"] == created_before
               and oc["version"] == 2 and oc["text"] == "Сделать обзор", str(oc)[:260])
-        st, new = http("GET", KP2 + f"/api/v2/commitments/{c2}")
+        st, new = http("GET", KP2 + f"/api/v2/commitments/{c2}", token=tb)
         nc = new["commitment"]
         check("новое обязательство: proposed, owner=B, тот же текст/срок/согласование",
               st == 200 and nc["status"] == "proposed" and nc["owner_agent_id"] == ag_b
@@ -214,10 +214,13 @@ def main():
         st, r = http("POST", KP2 + f"/api/v2/commitments/{c2}/transfer", {"to_agent": ag_c, "process_id": p2}, token=tb)
         c3 = r.get("commitment_id")
         check("B передаёт c2 -> C в рамках процесса: 200", st == 200 and c3 and r.get("process_id") == p2, f"{st} {r}")
-        st, old2 = http("GET", KP2 + f"/api/v2/commitments/{c2}")
+        st, old2 = http("GET", KP2 + f"/api/v2/commitments/{c2}", token=tb)
         check("c2 -> transferred (история цепочки сохранена)", old2["commitment"]["status"] == "transferred", str(old2)[:160])
-        st, allc = http("GET", KP2 + "/api/v2/commitments")
-        ids = {x["commitment_id"]: x["status"] for x in allc.get("commitments", [])}
+        ids = {}
+        for _tk in (ta, tb, tc):
+            _st, _c = http("GET", KP2 + "/api/v2/commitments", token=_tk)
+            for x in _c.get("commitments", []):
+                ids[x["commitment_id"]] = x["status"]
         check("все три записи цепочки на месте (transferred/transferred/proposed)",
               ids.get(c1) == "transferred" and ids.get(c2) == "transferred" and ids.get(c3) == "proposed", str(ids))
         st, r = http("POST", KP2 + f"/api/v2/commitments/{c3}/activate", {}, token=tc)
