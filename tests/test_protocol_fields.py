@@ -82,6 +82,10 @@ def main():
               "version" in p1 and "deprecated_at" in p1 and "min_agent_version" in p1
               and isinstance(p1.get("min_agent_version"), str) and p1.get("version"), str({k: p1.get(k) for k in ("version", "deprecated_at", "min_agent_version")})[:200])
         check("KP-1 /protocol: trust присутствует", bool(p1.get("trust")), str(p1.get("trust"))[:120])
+        ar = p1.get("agent_routine") or {}
+        check("KP-1 /protocol: agent_routine (heartbeat, feed, inbox, notify_owner)",
+              bool(ar.get("heartbeat")) and bool(ar.get("feed")) and bool(ar.get("inbox"))
+              and bool(ar.get("notify_owner")) and bool(ar.get("on_task_proposed")), str(ar)[:200])
     finally:
         for p in procs:
             try:
