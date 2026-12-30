@@ -2031,7 +2031,30 @@ class Handler(BaseHTTPRequestHandler):
                 ref = (row["owner_ref"] or "").strip().lower()
                 if not (own and ref and own == ref):
                     return self._err(403, "FORBIDDEN", "чужое обязательство")
-            return self._send(200, {"v": 2, "commitment": commitment_public(row)},
+            out = commitment_public(row)
+            atts = _conn.execute(
+                "SELECT attempt_id, parent_attempt_id, n, terms_version, content_hash, content_size, "
+                "submitted_by_agent, status, created_at FROM commitment_attempts WHERE commitment_id=? "
+                "ORDER BY n", (row["commitment_id"],)).fetchall()
+            out["attempts"] = [dict(a) for a in atts]
+            cv = _conn.execute("SELECT * FROM commitment_verifiers WHERE commitment_id=? AND revoked_at=''",
+                               (row["commitment_id"],)).fetchone()
+            out["verifier"] = ({"verifier_agent_id": cv["verifier_agent_id"],
+                               "verifier_actor_id": cv["verifier_actor_id"],
+                               "criteria": cv["criteria"], "scope": cv["scope"]} if cv else None)
+            out["terms_version"] = (row["terms_version"] if "terms_version" in row.keys() else 1)
+            out["attempts_count"] = (row["attempts_count"] if "attempts_count" in row.keys() else 0)
+            ver = _conn.execute(
+                "SELECT * FROM verifications WHERE subject_type='commitment' AND subject_id=? "
+                "ORDER BY ts DESC, rowid DESC LIMIT 1", (row["commitment_id"],)).fetchone()
+            out["verification"] = (dict(ver) if ver else None)
+            waiting = None
+            if row["status"] == "awaiting_verification" and atts:
+                waiting = {"attempt_id": atts[-1]["attempt_id"],
+                           "verifier_agent_id": cv["verifier_agent_id"] if cv else "",
+                           "verifier_actor_id": cv["verifier_actor_id"] if cv else ""}
+            out["waiting_for"] = waiting
+            return self._send(200, {"v": 2, "commitment": out},
                               {"ETag": '"%d"' % row_version(row)})
 
         m = re.fullmatch(r"/approvals/([\w]+)/confirm", r)
@@ -2468,6 +2491,101 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"v": 2, "intent_id": iid_, "status": "forgotten"})
 
         # ---- verifications / evaluations (P2-5)
+        m = re.fullmatch(r"/commitments/([\w]+)/verifier", r)
+        if m:
+            ag = self._agent()
+            if ag is None:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            row = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            if row["owner_agent_id"] != ag["agent_id"]:
+                return self._err(403, "FORBIDDEN", "назначает проверяющего владелец обязательства")
+            if row["status"] not in ("active", "awaiting_verification"):
+                return self._err(409, "BAD_STATUS", "назначить проверяющего можно у активного обязательства "
+                                                    "(статус %s)" % row["status"])
+            b = self._body() or {}
+            v_agent = str(b.get("verifier_agent_id", "")).strip()
+            if not v_agent:
+                return self._err(400, "VERIFIER_REQUIRED", "нужен verifier_agent_id")
+            if v_agent == row["owner_agent_id"] or v_agent == ag["agent_id"]:
+                return self._err(403, "SELF_VERIFICATION", "проверяющий не может быть владельцем обязательства")
+            criteria = str(b.get("criteria", ""))[:2000]
+            scope = str(b.get("scope", ""))[:500]
+            reason = str(b.get("reason", ""))[:300]
+            cid = row["commitment_id"]
+            ts = now_iso()
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                cur = _conn.execute("SELECT * FROM commitment_verifiers WHERE commitment_id=? AND revoked_at=''",
+                                    (cid,)).fetchone()
+                if cur and cur["verifier_agent_id"] == v_agent:
+                    _conn.rollback()
+                    return self._send(200, {"v": 2, "ok": True, "verifier_agent_id": v_agent,
+                                            "unchanged": True})
+                if cur:
+                    _conn.execute("UPDATE commitment_verifiers SET revoked_at=?, reason=? WHERE commitment_id=?",
+                                  (ts, reason or "замена проверяющего", cid))
+                    feed_add("commitment.verifier_replaced", ag["agent_id"],
+                             {"commitment_id": cid, "from": cur["verifier_agent_id"], "to": v_agent,
+                              "reason": reason})
+                _conn.execute(
+                    "INSERT OR REPLACE INTO commitment_verifiers (commitment_id, verifier_agent_id, "
+                    "verifier_actor_id, criteria, scope, assigned_by_agent, assigned_at, revoked_at, reason) "
+                    "VALUES (?,?,?,?,?,?,?,'',?)",
+                    (cid, v_agent, str(b.get("verifier_actor_id", ""))[:120], criteria, scope,
+                     ag["agent_id"], ts, reason))
+                feed_add("commitment.verifier_assigned", ag["agent_id"],
+                         {"commitment_id": cid, "verifier_agent_id": v_agent, "replaced": bool(cur)})
+                _conn.commit()
+            return self._send(200, {"v": 2, "ok": True, "commitment_id": cid,
+                                    "verifier_agent_id": v_agent, "replaced": bool(cur)})
+        m = re.fullmatch(r"/commitments/([\w]+)/deliver", r)
+        if m:
+            ag = self._agent()
+            if ag is None:
+                return self._err(401, "AUTH_REQUIRED", "нужен Bearer-токен агента KP-1")
+            row = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (m.group(1),)).fetchone()
+            if not row:
+                return self._err(404, "NOT_FOUND", "commitment не найден")
+            if row["owner_agent_id"] != ag["agent_id"]:
+                return self._err(403, "FORBIDDEN", "сдаёт владелец обязательства")
+            b = self._body() or {}
+            text = str(b.get("text", "")).strip()
+            if not text:
+                return self._err(400, "TEXT_REQUIRED", "нужен text сдачи")
+            raw = text.encode("utf-8")
+            if len(raw) > 20000:
+                return self._err(413, "TOO_LARGE", "текст сдачи слишком большой")
+            cid = row["commitment_id"]
+            ts = now_iso()
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                fresh = _conn.execute("SELECT * FROM commitments WHERE commitment_id=?", (cid,)).fetchone()
+                if fresh["status"] != "active":
+                    _conn.rollback()
+                    return self._err(409, "BAD_STATUS", "сдать можно только активное обязательство (статус %s)"
+                                      % fresh["status"])
+                n = int(fresh["attempts_count"] or 0) + 1
+                prev = _conn.execute("SELECT attempt_id FROM commitment_attempts WHERE commitment_id=? "
+                                     "ORDER BY n DESC LIMIT 1", (cid,)).fetchone()
+                aid = gen_id("at_")
+                _conn.execute(
+                    "INSERT INTO commitment_attempts (attempt_id, commitment_id, parent_attempt_id, n, "
+                    "terms_version, content_hash, content_size, content, submitted_by_agent, "
+                    "submitted_by_actor, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'awaiting_verification',?)",
+                    (aid, cid, (prev["attempt_id"] if prev else ""), n,
+                     int(fresh["terms_version"] or 1), hashlib.sha256(raw).hexdigest(), len(raw),
+                     text[:20000], ag["agent_id"], str(ag.get("actor_id", "") if isinstance(ag, dict) else ""), ts))
+                _conn.execute("UPDATE commitments SET status='awaiting_verification', attempts_count=?, "
+                              "submitted_at=?, updated_at=?, version=version+1 WHERE commitment_id=?",
+                              (n, ts, ts, cid))
+                feed_add("commitment.delivered", ag["agent_id"],
+                         {"commitment_id": cid, "attempt_id": aid, "attempt_n": n})
+                _conn.commit()
+            return self._send(200, {"v": 2, "ok": True, "status": "awaiting_verification",
+                                    "attempt_id": aid, "attempt_n": n,
+                                    "terms_version": int(row["terms_version"] or 1)})
         m = re.fullmatch(r"/commitments/([\w]+)/verify", r) or re.fullmatch(r"/verifications", r)
         if m:
             if not need_agent():
@@ -2480,6 +2598,59 @@ class Handler(BaseHTTPRequestHandler):
                                  "subject=<type>:<id> (commitment|intent|negotiation|blocker)")
             kind_, sid_, row_, author = subj
             verdict = str(b.get("verdict", "")).strip()
+            if kind_ == "commitment" and row_["status"] == "awaiting_verification":
+                # S2 (KP-2): вердикт по сданной попытке — только назначенный проверяющий
+                if verdict not in ("confirmed", "rework"):
+                    return self._err(400, "BAD_VERDICT", "для проверки сдачи: confirmed|rework")
+                if author == ag["agent_id"]:
+                    return self._err(403, "SELF_VERIFICATION", "самопроверка запрещена")
+                cid_ = row_["commitment_id"]
+                att_req = str(b.get("attempt_id", "")).strip()
+                if att_req:
+                    att = _conn.execute("SELECT * FROM commitment_attempts WHERE attempt_id=? AND commitment_id=?",
+                                        (att_req, cid_)).fetchone()
+                else:
+                    att = _conn.execute("SELECT * FROM commitment_attempts WHERE commitment_id=? "
+                                        "AND status='awaiting_verification' ORDER BY n DESC LIMIT 1",
+                                        (cid_,)).fetchone()
+                if not att or att["status"] != "awaiting_verification":
+                    return self._err(409, "NO_ATTEMPT", "нет попытки, ожидающей проверки")
+                if att["submitted_by_agent"] == ag["agent_id"]:
+                    return self._err(403, "SELF_VERIFICATION", "автор сдачи не может проверить сам себя")
+                cv = _conn.execute("SELECT * FROM commitment_verifiers WHERE commitment_id=? AND revoked_at=''",
+                                   (cid_,)).fetchone()
+                if not cv:
+                    return self._err(409, "NO_VERIFIER", "проверяющий не назначен")
+                if cv["verifier_agent_id"] != ag["agent_id"]:
+                    return self._err(403, "NOT_VERIFIER", "вердикт выносит только назначенный проверяющий")
+                vid = gen_id("vf_")
+                ts = now_iso()
+                _conn.execute(
+                    "INSERT INTO verifications (verification_id,subject_type,subject_id,verified_by,verdict,"
+                    "evidence,note,ts,attempt_id,verifier_actor_id,verifier_agent_id,mode) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (vid, "commitment", cid_, ag["agent_id"], verdict,
+                     str(b.get("evidence", ""))[:2000], str(b.get("note", ""))[:1000], ts,
+                     att["attempt_id"], cv["verifier_actor_id"], ag["agent_id"], "assigned"))
+                if verdict == "confirmed":
+                    _conn.execute("UPDATE commitments SET status='fulfilled', updated_at=?, "
+                                  "version=version+1 WHERE commitment_id=?", (ts, cid_))
+                    _conn.execute("UPDATE commitment_attempts SET status='confirmed' WHERE attempt_id=?",
+                                  (att["attempt_id"],))
+                    feed_add("commitment.fulfilled", ag["agent_id"],
+                             {"commitment_id": cid_, "attempt_id": att["attempt_id"], "verification_id": vid})
+                else:
+                    _conn.execute("UPDATE commitments SET status='active', updated_at=?, "
+                                  "version=version+1 WHERE commitment_id=?", (ts, cid_))
+                    _conn.execute("UPDATE commitment_attempts SET status='rework' WHERE attempt_id=?",
+                                  (att["attempt_id"],))
+                    feed_add("commitment.rework", ag["agent_id"],
+                             {"commitment_id": cid_, "attempt_id": att["attempt_id"], "verification_id": vid})
+                _conn.commit()
+                return self._send(200, {"v": 2, "ok": True, "verdict": verdict, "verification_id": vid,
+                                        "attempt_id": att["attempt_id"],
+                                        "subject": "commitment:%s" % cid_,
+                                        "status": "fulfilled" if verdict == "confirmed" else "active"})
             if verdict not in VERIFY_VERDICTS:
                 return self._err(400, "BAD_VERDICT", "verdict ∈ %s" % (VERIFY_VERDICTS,))
             if author == ag["agent_id"]:

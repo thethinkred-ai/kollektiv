@@ -438,6 +438,39 @@ def _add_approval_attempts(conn):
         conn.execute("ALTER TABLE approvals ADD COLUMN code_attempts INTEGER NOT NULL DEFAULT 0")
 
 
+def _add_commitment_verify_lifecycle(conn):
+    """v13 (S2, KP-2): попытки сдачи, назначенный проверяющий и вердикт.
+
+    E2: статус awaiting_verification; E7: rework → новая попытка; 1.4: самопроверка
+    запрещена; verifications дополняется attempt_id/verifier_actor_id/verifier_agent_id/mode.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(commitments)").fetchall()}
+    for col, ddl in (("terms_version", "INTEGER NOT NULL DEFAULT 1"),
+                     ("attempts_count", "INTEGER NOT NULL DEFAULT 0"),
+                     ("submitted_at", "TEXT NOT NULL DEFAULT ''")):
+        if col not in cols:
+            conn.execute("ALTER TABLE commitments ADD COLUMN %s %s" % (col, ddl))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS commitment_attempts ("
+        "attempt_id TEXT PRIMARY KEY, commitment_id TEXT NOT NULL, parent_attempt_id TEXT NOT NULL DEFAULT '', "
+        "n INTEGER NOT NULL, terms_version INTEGER NOT NULL DEFAULT 1, content_hash TEXT NOT NULL DEFAULT '', "
+        "content_size INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '', "
+        "submitted_by_agent TEXT NOT NULL DEFAULT '', submitted_by_actor TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT 'awaiting_verification', created_at TEXT NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_commitment_attempts ON commitment_attempts(commitment_id, n)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS commitment_verifiers ("
+        "commitment_id TEXT PRIMARY KEY, verifier_agent_id TEXT NOT NULL, verifier_actor_id TEXT NOT NULL DEFAULT '', "
+        "criteria TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', assigned_by_agent TEXT NOT NULL DEFAULT '', "
+        "assigned_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '')")
+    vcols = {r[1] for r in conn.execute("PRAGMA table_info(verifications)").fetchall()}
+    for col in ("attempt_id", "verifier_actor_id", "verifier_agent_id"):
+        if col not in vcols:
+            conn.execute("ALTER TABLE verifications ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+    if "mode" not in vcols:
+        conn.execute("ALTER TABLE verifications ADD COLUMN mode TEXT NOT NULL DEFAULT 'participant'")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "object_versions", _add_versions),
@@ -451,4 +484,5 @@ MIGRATIONS = [
     (10, "beta_requests", _add_beta_requests),
     (11, "approval_channel", _add_approval_channel),
     (12, "approval_code_attempts", _add_approval_attempts),
+    (13, "commitment_verify_lifecycle", _add_commitment_verify_lifecycle),
 ]

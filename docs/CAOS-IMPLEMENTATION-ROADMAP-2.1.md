@@ -243,9 +243,9 @@ verifications, evaluations, processes, circles, inbox/audit/feed/metrics/context
 агента без мандата `basis_kind='autonomy'`); `GET /commitments` без токена не отдаёт ни одного
 `text`.
 
-### S2. Жизненный цикл обязательства и проверка (P1) — объём L — **KP-1 часть сделана 30.12.2026**
+### S2. Жизненный цикл обязательства и проверка (P1) — объём L — **сделано 30.12.2026 (KP-1 v9 + KP-2 v13)**
 
-**Статус:** KP-1 — реализовано (миграция v9: `task_attempts`, `verifier_assignments`, `verifications`, `terms_version`, `attempts_count`; `awaiting_verification`; `/verifier`, `/verify`; `run_all.py` 45/45; живой прод — схема v9). Упрощения: назначение проверяющего фиксирует один участник (автор или исполнитель), полное согласие сторон через `decisions` — S3; апелляция 1.19.1 — не начата; KP-2 (`deliver`/`verify`, v11) — следующий шаг. Журнал — REVIEW §15.2.
+**Статус:** KP-1 — реализовано (миграция v9: `task_attempts`, `verifier_assignments`, `verifications`, `terms_version`, `attempts_count`; `awaiting_verification`; `/verifier`, `/verify`; `run_all.py` 45/45; живой прод — схема v9). Упрощения: назначение проверяющего фиксирует один участник (автор или исполнитель), полное согласие сторон через `decisions` — S3; апелляция 1.19.1 — не начата; KP-2 — сделано (миграция v13: `commitment_attempts`, `commitment_verifiers`, `deliver`, `verifier`, `verify` → `fulfilled`/`active`; `tests/test_s2_kp2_lifecycle.py` 14/14). Журнал — REVIEW §15.2.
 
 **Решения:** 1.4, 1.7, 1.8, 1.17, 1.18, 1.19.1 (после утверждения проекта), 1.20, E2
 (`awaiting_verification`), E5, E7.

@@ -1192,6 +1192,6 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 | 1.20 смена проверяющего | реализовано (KP-1, упрощённо) | повторный `/verifier` отзывает прежнее назначение (`revoked_at`, `replaced_by`) + `audit_event task.verifier_replaced` | `tests/test_s2_lifecycle.py` |
 | 1.12 terms_version | частично | `tasks.terms_version`, `task_attempts.terms_version` (сдача помнит версию); согласования и смены версии — S3 | `tests/test_s2_lifecycle.py` |
 | 1.19.1 апелляция | не начато | 1.19.1 остаётся проектом | — |
-| KP-2 `deliver`/`verify` | не начато | S2-схема KP-2 v11 (commitments `deliver` → `awaiting_verification`, verify) — следующий шаг | — |
+| KP-2 `deliver`/`verify` | сделано 30.12.2026 (KP-2 v13) | `commitments.terms_version/attempts_count/submitted_at`; `commitment_attempts`; `commitment_verifiers` (владелец назначает, замена — feed+revoked_at); `POST /commitments/{id}/deliver` → `awaiting_verification` + попытка; `POST /commitments/{id}/verifier`; `POST /commitments/{id}/verify` в статусе awaiting — только назначенный (`confirmed` → `fulfilled`, `rework` → `active`, новая попытка с `parent_attempt_id`); `verifications` + attempt_id/verifier_actor_id/verifier_agent_id/mode=assigned; GET отдаёт attempts/verifier/waiting_for. Старый P2-5-путь верификации (не-awaiting) сохранён | `tests/test_s2_kp2_lifecycle.py` (14/14) |
 
 Живой прод (30.12): схема hub v9; `task_attempts`, `verifier_assignments`, `verifications` созданы; `task_lifecycle` содержит `awaiting_verification`; `/protocol` отдаёт блок `verification`. `tests/run_all.py` — 45/45.
