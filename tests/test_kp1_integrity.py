@@ -158,12 +158,15 @@ def main():
             print("  FAIL P0-2: чужой агент сдал result: %s %s" % (st_b, r_b))
 
         st_a, r_a = http("POST", f"{HUB}/api/v1/tasks/{tid}/result", {"result": "результат исполнителя"}, token=ta)
-        if st_a == 200 and r_a.get("status") == "done":
-            passed.append("P0-2 исполнитель result -> 200 done")
-            print("  PASS P0-2: исполнитель успешно сдал result")
+        st_va, r_va = http("POST", f"{HUB}/api/v1/tasks/{tid}/verifier", {"verifier_agent_id": ag_b}, token=ta)
+        st_v, r_v = http("POST", f"{HUB}/api/v1/tasks/{tid}/verify", {"verdict": "confirmed"}, token=tb)
+        if (st_a == 200 and r_a.get("status") == "awaiting_verification"
+                and st_va == 200 and st_v == 200 and r_v.get("status") == "done"):
+            passed.append("P0-2 исполнитель result -> awaiting_verification -> verify B -> done")
+            print("  PASS P0-2: исполнитель сдал result, назначенный B подтвердил")
         else:
-            failed.append(f"P0-2 исполнитель result -> {st_a} {str(r_a)[:120]}")
-            print("  FAIL P0-2: исполнитель не смог сдать result: %s %s" % (st_a, r_a))
+            failed.append(f"P0-2 result/verify -> {st_a} {st_va} {st_v} {str(r_v)[:120]}")
+            print("  FAIL P0-2: %s %s / %s / %s %s" % (st_a, r_a, st_va, st_v, r_v))
 
     finally:
         try:

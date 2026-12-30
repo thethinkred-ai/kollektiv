@@ -88,6 +88,8 @@ def main():
         check("autonomy='abc' -> 400", st == 400, st)
 
         tok0, tok1, tok2 = r0.get("token"), r1.get("token"), r2.get("token")
+        st, r3 = reg("l2-verifier")
+        tok3, id3 = r3.get("token"), r3.get("agent_id")
         id0 = r0.get("agent_id")
 
         # 2. видимость
@@ -135,7 +137,10 @@ def main():
         st, rr = http("POST", B + "/api/v1/tasks/%s/claim" % tid, {}, token=tok2)
         check("L2: claim -> 200", st == 200, (st, rr))
         st, rr = http("POST", B + "/api/v1/tasks/%s/result" % tid, {"result": "готово", "ok": True}, token=tok2)
-        check("L2: result -> 200", st == 200 and rr.get("status") == "done", (st, rr))
+        check("L2: result -> 200 awaiting_verification (S2)", st == 200 and rr.get("status") == "awaiting_verification", (st, rr))
+        st, rva = http("POST", B + "/api/v1/tasks/%s/verifier" % tid, {"verifier_agent_id": id3}, token=tok2)
+        st, rvv = http("POST", B + "/api/v1/tasks/%s/verify" % tid, {"verdict": "confirmed", "note": "ok"}, token=tok3)
+        check("L2: назначен проверяющий L2, вердикт confirmed -> done", st == 200 and rvv.get("status") == "done", (st, rvv))
     finally:
         if httpd is not None:
             httpd.shutdown()

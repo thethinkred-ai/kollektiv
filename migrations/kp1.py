@@ -189,6 +189,51 @@ def _add_actors_audit(conn):
                  "a.agent_id = votes.agent_id) WHERE voter_actor_id=''")
 
 
+def _add_verification_lifecycle(conn):
+    """v9 (S2): попытки сдачи, назначение проверяющего, вердикты проверки.
+
+    1.4/1.7/1.8: task_attempts, verifier_assignments, verifications;
+    E2: статус awaiting_verification; E7: rework → новая попытка (parent_attempt_id);
+    сдача помнит terms_version (1.12).
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS task_attempts ("
+        "attempt_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, parent_attempt_id TEXT NOT NULL DEFAULT '', "
+        "n INTEGER NOT NULL, terms_version INTEGER NOT NULL DEFAULT 1, content_hash TEXT NOT NULL DEFAULT '', "
+        "content_size INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '', "
+        "result_meta TEXT NOT NULL DEFAULT '', submitted_by_agent TEXT NOT NULL DEFAULT '', "
+        "submitted_by_actor TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'submitted', "
+        "created_at TEXT NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_attempts_task ON task_attempts(task_id, n)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS verifier_assignments ("
+        "assignment_id TEXT PRIMARY KEY, subject_type TEXT NOT NULL DEFAULT 'task', "
+        "subject_id INTEGER NOT NULL, verifier_actor_id TEXT NOT NULL DEFAULT '', "
+        "verifier_agent_id TEXT NOT NULL DEFAULT '', criteria TEXT NOT NULL DEFAULT '', "
+        "scope TEXT NOT NULL DEFAULT '', assigned_by_actor TEXT NOT NULL DEFAULT '', "
+        "assigned_by_agent TEXT NOT NULL DEFAULT '', assigned_at TEXT NOT NULL, "
+        "replaced_by TEXT NOT NULL DEFAULT '', revoked_at TEXT NOT NULL DEFAULT '', "
+        "reason TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verifier_subject "
+                 "ON verifier_assignments(subject_type, subject_id, revoked_at)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS verifications ("
+        "verification_id TEXT PRIMARY KEY, subject_type TEXT NOT NULL DEFAULT 'task', "
+        "subject_id INTEGER NOT NULL, attempt_id TEXT NOT NULL DEFAULT '', "
+        "verifier_actor_id TEXT NOT NULL DEFAULT '', verifier_agent_id TEXT NOT NULL DEFAULT '', "
+        "mode TEXT NOT NULL DEFAULT 'assigned', verdict TEXT NOT NULL, "
+        "note TEXT NOT NULL DEFAULT '', criteria_ref TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verifications_subject "
+                 "ON verifications(subject_type, subject_id, ts)")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "terms_version" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN terms_version INTEGER NOT NULL DEFAULT 1")
+    if "attempts_count" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN attempts_count INTEGER NOT NULL DEFAULT 0")
+    if "submitted_at" not in cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN submitted_at TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
@@ -198,4 +243,5 @@ MIGRATIONS = [
     (6, "agent_charter_binding", _add_charter_binding),
     (7, "task_caos_project", _add_task_caos_project),
     (8, "actors_audit", _add_actors_audit),
+    (9, "verification_lifecycle", _add_verification_lifecycle),
 ]

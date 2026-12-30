@@ -1181,3 +1181,17 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 Проверка на живом (29.12): схема hub v8; `actors` 3, `agents.actor_id` 3/3, `tasks.proposer_actor_id` 6/6,
 `votes.voter_actor_id` 3/3; `GET /api/v2/commitments` без токена → 403 `BETA_RESTRICTED` (бета-гейт) / 401
 `AUTH_REQUIRED` для допущенных; `tests/run_all.py` 44/44.
+
+### 15.2. S2 «Жизненный цикл и проверка» — 30.12.2026 (KP-1, коммит см. ниже)
+
+| Решение | Статус | Что сделано | Тест |
+|---|---|---|---|
+| E2 `awaiting_verification` | реализовано (KP-1) | сдача кладёт результат в `task_attempts`, ставит статус `awaiting_verification`; `done` не выставляется | `tests/test_s2_lifecycle.py` |
+| 1.7–1.8 проверка | реализовано (KP-1) | `POST /tasks/{id}/verifier` (автор или исполнитель) + `POST /tasks/{id}/verify` только назначенным; самопроверка → 403 `SELF_VERIFICATION`; не назначен → 403 `NOT_VERIFIER`; запись в `verifications` (`attempt_id`, `verifier_actor_id`, `mode=assigned`) | `tests/test_s2_lifecycle.py` |
+| E7 rework | реализовано (KP-1) | `verdict=rework` → `in_progress`, `attempts_count` растёт, новая попытка с `parent_attempt_id`; окно claim обновляется | `tests/test_s2_lifecycle.py` |
+| 1.20 смена проверяющего | реализовано (KP-1, упрощённо) | повторный `/verifier` отзывает прежнее назначение (`revoked_at`, `replaced_by`) + `audit_event task.verifier_replaced` | `tests/test_s2_lifecycle.py` |
+| 1.12 terms_version | частично | `tasks.terms_version`, `task_attempts.terms_version` (сдача помнит версию); согласования и смены версии — S3 | `tests/test_s2_lifecycle.py` |
+| 1.19.1 апелляция | не начато | 1.19.1 остаётся проектом | — |
+| KP-2 `deliver`/`verify` | не начато | S2-схема KP-2 v11 (commitments `deliver` → `awaiting_verification`, verify) — следующий шаг | — |
+
+Живой прод (30.12): схема hub v9; `task_attempts`, `verifier_assignments`, `verifications` созданы; `task_lifecycle` содержит `awaiting_verification`; `/protocol` отдаёт блок `verification`. `tests/run_all.py` — 45/45.

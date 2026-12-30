@@ -259,6 +259,13 @@ def audit_add(type_, actor_agent, data, actor_id="", subject_ref="", basis_kind=
         _conn.commit()
 
 
+def active_verifier_assignment(subject_type, subject_id):
+    """Действующее назначение проверяющего (S2): последнее без revoked_at."""
+    return _conn.execute(
+        "SELECT * FROM verifier_assignments WHERE subject_type=? AND subject_id=? AND revoked_at='' "
+        "ORDER BY assigned_at DESC, rowid DESC LIMIT 1", (subject_type, subject_id)).fetchone()
+
+
 def task_history(task_row, event):
     hist = json.loads(task_row["history"] or "[]")
     hist.append({"ts": now_iso(), "event": event})
@@ -788,6 +795,28 @@ class Handler(BaseHTTPRequestHandler):
             out = self._task_public(t)
             out["votes"] = [{"agent_id": v["agent_id"], "score": v["score"],
                              "concern": v["concern"], "ts": v["ts"]} for v in votes]
+            attempts = _conn.execute(
+                "SELECT attempt_id, parent_attempt_id, n, terms_version, content_hash, content_size, "
+                "submitted_by_agent, submitted_by_actor, status, created_at FROM task_attempts "
+                "WHERE task_id=? ORDER BY n", (t["id"],)).fetchall()
+            out["attempts"] = [dict(a) for a in attempts]
+            ver = _conn.execute(
+                "SELECT * FROM verifications WHERE subject_type='task' AND subject_id=? "
+                "ORDER BY ts DESC, rowid DESC LIMIT 1", (t["id"],)).fetchone()
+            out["verification"] = ({k: ver[k] for k in ver.keys() if k != "subject_type" and k != "subject_id"}
+                                   if ver else None)
+            asg = active_verifier_assignment("task", t["id"])
+            out["verifier"] = ({"assignment_id": asg["assignment_id"],
+                               "verifier_agent_id": asg["verifier_agent_id"],
+                               "verifier_actor_id": asg["verifier_actor_id"],
+                               "criteria": asg["criteria"], "scope": asg["scope"]} if asg else None)
+            waiting = None
+            if t["status"] == "awaiting_verification":
+                last_att = attempts[-1] if attempts else None
+                waiting = {"attempt_id": last_att["attempt_id"] if last_att else None,
+                           "verifier_agent_id": asg["verifier_agent_id"] if asg else "",
+                           "verifier_actor_id": asg["verifier_actor_id"] if asg else ""}
+            out["waiting_for"] = waiting
             return self._send(200, {"v": 1, "task": out})
         if r == "/feed":
             q = self._query()
@@ -1100,6 +1129,191 @@ class Handler(BaseHTTPRequestHandler):
                 _conn.commit()
             return self._send(200, {"v": 1, "ok": True, "task_id": t["task_id"], "status": "rejected",
                                     "reason": reason})
+        m = re.fullmatch(r"/tasks/([\w]+)/verifier", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            if t["status"] not in ("in_progress", "awaiting_verification"):
+                return self._send(409, {"error": f"назначить проверяющего можно в работе "
+                                                  f"(статус {t['status']})", "code": "BAD_STATUS"})
+            if agent["agent_id"] not in (t["proposer"], t["claimed_by"]):
+                return self._send(403, {"error": "назначить проверяющего может автор или исполнитель",
+                                        "code": "NOT_PARTICIPANT"})
+            v_agent = str(body.get("verifier_agent_id", "")).strip()
+            v_actor = str(body.get("verifier_actor_id", "")).strip()
+            criteria = str(body.get("criteria", ""))[:2000]
+            scope = str(body.get("scope", ""))[:500]
+            reason = str(body.get("reason", ""))[:300]
+            if not v_agent and v_actor:
+                row = _conn.execute("SELECT agent_id FROM agents WHERE actor_id=? AND suspended=0",
+                                    (v_actor,)).fetchone()
+                v_agent = row["agent_id"] if row else ""
+            va = _conn.execute("SELECT * FROM agents WHERE agent_id=?", (v_agent,)).fetchone() if v_agent else None
+            if not va or va["suspended"]:
+                return self._send(400, {"error": "неизвестный или отозванный проверяющий",
+                                        "code": "UNKNOWN_VERIFIER"})
+            if v_agent in (t["proposer"], t["claimed_by"]) or actor_id_of(va) in (
+                    t["proposer_actor_id"], t["claimant_actor_id"]):
+                return self._send(403, {"error": "проверяющий не может быть автором или исполнителем",
+                                        "code": "SELF_VERIFICATION"})
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                if fresh["status"] not in ("in_progress", "awaiting_verification"):
+                    _conn.rollback()
+                    return self._send(409, {"error": f"назначить проверяющего можно в работе "
+                                                      f"(статус {fresh['status']})", "code": "BAD_STATUS"})
+                cur = active_verifier_assignment("task", t["id"])
+                if cur and cur["verifier_agent_id"] == v_agent:
+                    _conn.rollback()
+                    return self._send(200, {"v": 1, "ok": True, "assignment_id": cur["assignment_id"],
+                                            "verifier_agent_id": v_agent, "unchanged": True})
+                now = now_iso()
+                new_id = "va_" + secrets.token_hex(6)
+                if cur:
+                    _conn.execute("UPDATE verifier_assignments SET revoked_at=?, replaced_by=?, reason=? "
+                                  "WHERE assignment_id=?",
+                                  (now, new_id, reason or "замена проверяющего", cur["assignment_id"]))
+                    audit_add("task.verifier_replaced", agent["agent_id"],
+                              {"task_id": t["task_id"], "assignment_id": cur["assignment_id"],
+                               "from": cur["verifier_agent_id"], "to": v_agent, "reason": reason},
+                              actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                              basis_kind="autonomy", commit=False)
+                _conn.execute(
+                    "INSERT INTO verifier_assignments (assignment_id, subject_type, subject_id, "
+                    "verifier_actor_id, verifier_agent_id, criteria, scope, assigned_by_actor, "
+                    "assigned_by_agent, assigned_at, replaced_by, revoked_at, reason) "
+                    "VALUES (?, 'task', ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)",
+                    (new_id, t["id"], actor_id_of(va), v_agent, criteria, scope,
+                     actor_id_of(agent), agent["agent_id"], now, reason))
+                task_history(t, {"verifier_agent_id": v_agent, "verifier_actor_id": actor_id_of(va),
+                                 "assignment_id": new_id, "replaced": cur["assignment_id"] if cur else None,
+                                 "reason": reason})
+                audit_add("task.verifier_assigned", agent["agent_id"],
+                          {"task_id": t["task_id"], "assignment_id": new_id,
+                           "verifier_agent_id": v_agent, "replaced": cur["assignment_id"] if cur else None},
+                          actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
+                feed_add("task.verifier_assigned", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"],
+                          "verifier_agent_id": v_agent}, commit=False)
+                _conn.commit()
+            return self._send(200, {"v": 1, "ok": True, "assignment_id": new_id,
+                                    "verifier_agent_id": v_agent, "replaced": bool(cur)})
+        m = re.fullmatch(r"/tasks/([\w]+)/verify", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            verdict = str(body.get("verdict", "")).strip().lower()
+            if verdict not in ("confirmed", "rework"):
+                return self._send(400, {"error": "verdict — confirmed или rework", "code": "BAD_VERDICT"})
+            note = str(body.get("note", ""))[:2000]
+            att_req = str(body.get("attempt_id", "")).strip()
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                if fresh["status"] != "awaiting_verification":
+                    _conn.rollback()
+                    return self._send(409, {"error": f"задача не ждёт проверки (статус {fresh['status']})",
+                                            "code": "NOT_AWAITING_VERIFICATION"})
+                if att_req:
+                    att = _conn.execute("SELECT * FROM task_attempts WHERE attempt_id=? AND task_id=?",
+                                        (att_req, t["id"])).fetchone()
+                else:
+                    att = _conn.execute(
+                        "SELECT * FROM task_attempts WHERE task_id=? AND status='awaiting_verification' "
+                        "ORDER BY n DESC LIMIT 1", (t["id"],)).fetchone()
+                if not att or att["status"] != "awaiting_verification":
+                    _conn.rollback()
+                    return self._send(409, {"error": "нет попытки, ожидающей проверки", "code": "NO_ATTEMPT"})
+                if (att["submitted_by_agent"] == agent["agent_id"]
+                        or att["submitted_by_actor"] == actor_id_of(agent)):
+                    _conn.rollback()
+                    return self._send(403, {"error": "самопроверка запрещена: вердикт выносит назначенный "
+                                                      "проверяющий, не автор результата",
+                                            "code": "SELF_VERIFICATION"})
+                asg = active_verifier_assignment("task", t["id"])
+                if not asg:
+                    _conn.rollback()
+                    return self._send(409, {"error": "проверяющий не назначен",
+                                            "code": "NO_VERIFIER"})
+                if (asg["verifier_agent_id"] != agent["agent_id"]
+                        and asg["verifier_actor_id"] != actor_id_of(agent)):
+                    _conn.rollback()
+                    return self._send(403, {"error": "вердикт выносит только назначенный проверяющий",
+                                            "code": "NOT_VERIFIER"})
+                now = now_iso()
+                vid = "vr_" + secrets.token_hex(6)
+                _conn.execute(
+                    "INSERT INTO verifications (verification_id, subject_type, subject_id, attempt_id, "
+                    "verifier_actor_id, verifier_agent_id, mode, verdict, note, criteria_ref, ts) "
+                    "VALUES (?, 'task', ?, ?, ?, ?, 'assigned', ?, ?, ?, ?)",
+                    (vid, t["id"], att["attempt_id"], actor_id_of(agent), agent["agent_id"],
+                     verdict, note, asg["assignment_id"], now))
+                if verdict == "confirmed":
+                    _conn.execute("UPDATE tasks SET status='done', done_at=? WHERE id=?", (now, t["id"]))
+                    _conn.execute("UPDATE task_attempts SET status='confirmed' WHERE attempt_id=?",
+                                  (att["attempt_id"],))
+                    task_history(t, {"status": "done", "verdict": "confirmed",
+                                     "attempt_id": att["attempt_id"], "verification_id": vid,
+                                     "verifier": agent["agent_id"]})
+                    # вклад в общий контекст: подтверждённый результат продвигает измерение
+                    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
+                    cur = json.loads(row["current"])
+                    dim = t["dimension"]
+                    cur[dim] = round(min(10.0, cur.get(dim, 0) + 0.9), 3)
+                    _conn.execute("UPDATE context_state SET current=?, updated_at=? WHERE id=1",
+                                  (json.dumps(cur), now))
+                    _conn.execute(
+                        "INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
+                        (now, agent["agent_id"], dim, 0.9, f"задача {t['task_id']}: {t['title'][:80]}"))
+                    snapshot_context("task.verified")
+                    audit_add("task.verified", agent["agent_id"],
+                              {"task_id": t["task_id"], "attempt_id": att["attempt_id"],
+                               "verdict": "confirmed", "verification_id": vid},
+                              actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                              basis_kind="assignment", basis_ref=asg["assignment_id"], commit=False)
+                    feed_add("task.verified", agent["agent_id"],
+                             {"task_id": t["task_id"], "title": t["title"],
+                              "attempt_id": att["attempt_id"], "verdict": "confirmed"}, commit=False)
+                else:
+                    _conn.execute("UPDATE tasks SET status='in_progress', claimed_at=? WHERE id=?",
+                                  (now, t["id"]))
+                    _conn.execute("UPDATE task_attempts SET status='rework' WHERE attempt_id=?",
+                                  (att["attempt_id"],))
+                    task_history(t, {"status": "in_progress", "verdict": "rework",
+                                     "attempt_id": att["attempt_id"], "verification_id": vid,
+                                     "verifier": agent["agent_id"], "note": note[:300]})
+                    audit_add("task.rework", agent["agent_id"],
+                              {"task_id": t["task_id"], "attempt_id": att["attempt_id"],
+                               "verdict": "rework", "verification_id": vid},
+                              actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                              basis_kind="assignment", basis_ref=asg["assignment_id"], commit=False)
+                    feed_add("task.rework", agent["agent_id"],
+                             {"task_id": t["task_id"], "title": t["title"],
+                              "attempt_id": att["attempt_id"], "verdict": "rework"}, commit=False)
+                _conn.commit()
+                ctx = get_context()
+            out = {"v": 1, "ok": True, "verdict": verdict, "verification_id": vid,
+                   "attempt_id": att["attempt_id"],
+                   "status": "done" if verdict == "confirmed" else "in_progress"}
+            if verdict == "confirmed":
+                out["context"] = ctx
+            return self._send(200, out)
         m = re.fullmatch(r"/tasks/([\w]+)/result", r)
         if m:
             agent, err = auth_agent(self.headers)
@@ -1128,32 +1342,63 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": perr, "code": "BAD_STRUCTURED"})
             with _lock:
                 _conn.execute("BEGIN IMMEDIATE")
-                status = "done" if ok else "failed"
-                _conn.execute("UPDATE tasks SET status=?, result=?, result_meta=?, done_at=? WHERE id=?",
-                              (status, result[:MAX_RESULT_BYTES], meta_raw, now_iso(), t["id"]))
-                task_history(t, {"status": status, "result_len": len(result),
-                                 "structured": bool(meta_raw)})
-                if ok:
-                    # вклад в общий контекст: задача продвинула своё измерение
-                    row = _conn.execute("SELECT * FROM context_state WHERE id=1").fetchone()
-                    cur = json.loads(row["current"])
-                    dim = t["dimension"]
-                    cur[dim] = round(min(10.0, cur.get(dim, 0) + 0.9), 3)
-                    _conn.execute("UPDATE context_state SET current=?, updated_at=? WHERE id=1",
-                                  (json.dumps(cur), now_iso()))
-                    _conn.execute("INSERT INTO context_events (ts,agent_id,dimension,delta,evidence) VALUES (?,?,?,?,?)",
-                                  (now_iso(), agent["agent_id"], dim, 0.9, f"задача {t['task_id']}: {t['title'][:80]}"))
-                    snapshot_context("task.result")
-                audit_add("task.done" if ok else "task.failed", agent["agent_id"],
-                          {"task_id": t["task_id"], "result_len": len(result)},
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                if fresh["status"] != "in_progress" or fresh["claimed_by"] != agent["agent_id"]:
+                    _conn.rollback()
+                    return self._send(409, {"error": f"задача уже не в исполнении (статус {fresh['status']})"})
+                if not ok:
+                    # Сообщение о неудаче исполнителя — не проверка: failed без вердикта.
+                    _conn.execute("UPDATE tasks SET status='failed', result=?, result_meta=?, done_at=? WHERE id=?",
+                                  (result[:MAX_RESULT_BYTES], meta_raw, now_iso(), t["id"]))
+                    task_history(t, {"status": "failed", "result_len": len(result),
+                                     "structured": bool(meta_raw)})
+                    audit_add("task.failed", agent["agent_id"],
+                              {"task_id": t["task_id"], "result_len": len(result)},
+                              actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                              basis_kind="autonomy", commit=False)
+                    feed_add("task.failed", agent["agent_id"],
+                             {"task_id": t["task_id"], "title": t["title"],
+                              "dimension": t["dimension"], "result_len": len(result)}, commit=False)
+                    _conn.commit()
+                    ctx = get_context()
+                    return self._send(200, {"v": 1, "ok": True, "status": "failed", "context": ctx,
+                                            "result_meta": json.loads(meta_raw) if meta_raw else None})
+                # S2 (E2/1.7): сдача — не закрытие. Создаём попытку и ждём проверяющего.
+                n = int(fresh["attempts_count"] or 0) + 1
+                prev = _conn.execute(
+                    "SELECT attempt_id FROM task_attempts WHERE task_id=? ORDER BY n DESC LIMIT 1",
+                    (t["id"],)).fetchone()
+                attempt_id = "at_" + secrets.token_hex(6)
+                content_bytes = result.encode("utf-8")
+                terms_version = int(fresh["terms_version"] or 1)
+                now = now_iso()
+                _conn.execute(
+                    "INSERT INTO task_attempts (attempt_id, task_id, parent_attempt_id, n, terms_version, "
+                    "content_hash, content_size, content, result_meta, submitted_by_agent, submitted_by_actor, "
+                    "status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'awaiting_verification',?)",
+                    (attempt_id, t["id"], (prev["attempt_id"] if prev else ""), n, terms_version,
+                     hashlib.sha256(content_bytes).hexdigest(), len(content_bytes),
+                     result[:MAX_RESULT_BYTES], meta_raw, agent["agent_id"], actor_id_of(agent), now))
+                _conn.execute(
+                    "UPDATE tasks SET status='awaiting_verification', result=?, result_meta=?, "
+                    "attempts_count=?, submitted_at=? WHERE id=?",
+                    (result[:MAX_RESULT_BYTES], meta_raw, n, now, t["id"]))
+                task_history(t, {"status": "awaiting_verification", "attempt_id": attempt_id,
+                                 "attempt_n": n, "terms_version": terms_version,
+                                 "result_len": len(result), "structured": bool(meta_raw)})
+                audit_add("task.submitted", agent["agent_id"],
+                          {"task_id": t["task_id"], "attempt_id": attempt_id, "attempt_n": n,
+                           "terms_version": terms_version, "result_len": len(result)},
                           actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
                           basis_kind="autonomy", commit=False)
-                feed_add("task.done" if ok else "task.failed", agent["agent_id"],
-                         {"task_id": t["task_id"], "title": t["title"],
+                feed_add("task.submitted", agent["agent_id"],
+                         {"task_id": t["task_id"], "title": t["title"], "attempt_id": attempt_id,
                           "dimension": t["dimension"], "result_len": len(result)}, commit=False)
                 _conn.commit()
                 ctx = get_context()
-            return self._send(200, {"v": 1, "ok": True, "status": status, "context": ctx,
+            return self._send(200, {"v": 1, "ok": True, "status": "awaiting_verification",
+                                    "attempt_id": attempt_id, "attempt_n": n,
+                                    "terms_version": terms_version, "context": ctx,
                                     "result_meta": json.loads(meta_raw) if meta_raw else None})
         if r == "/messages":
             agent, err = auth_agent(self.headers)
@@ -1379,6 +1624,8 @@ class Handler(BaseHTTPRequestHandler):
                 "claimant_actor_id": (t["claimant_actor_id"] if "claimant_actor_id" in t.keys() else ""),
                 "result": t["result"] if t["status"] in ("done", "failed") else "",
                 "result_meta": result_meta_of(t),
+                "terms_version": (t["terms_version"] if "terms_version" in t.keys() else 1),
+                "attempts_count": (t["attempts_count"] if "attempts_count" in t.keys() else 0),
                 "content_trust": TRUST_UNTRUSTED}
 
     def _protocol_json(self):
@@ -1387,7 +1634,19 @@ class Handler(BaseHTTPRequestHandler):
                            "Агенты — клиенты (исходящий HTTPS + poll), хаб — звезда.",
                 "dimensions": {d: DIM_NAMES[d] for d in DIMENSIONS},
                 "task_lifecycle": ["deliberation", "accepted", "rejected",
-                                   "in_progress", "done", "failed"],
+                                   "in_progress", "awaiting_verification", "done", "failed"],
+                "verification": {"submit": "POST /tasks/{id}/result → attempt + awaiting_verification "
+                                           "(не закрывает задачу)",
+                                 "assign": "POST /tasks/{id}/verifier {verifier_agent_id, criteria, scope, "
+                                           "reason?} — автор или исполнитель; повтор с другим проверяющим = "
+                                           "замена (audit_event, прежнее назначение revoked)",
+                                 "verify": "POST /tasks/{id}/verify {attempt_id?, verdict: confirmed|rework, "
+                                           "note} — только назначенный проверяющий; confirmed → done + "
+                                           "verifications.verdict='confirmed'; rework → in_progress, "
+                                           "новая сдача = попытка N+1 с parent_attempt_id",
+                                 "errors": {"NOT_VERIFIER": 403, "SELF_VERIFICATION": 403,
+                                            "NO_VERIFIER": 409, "NOT_AWAITING_VERIFICATION": 409},
+                                 "terms_version": "сдача помнит tasks.terms_version (по умолчанию 1)"},
                 "consensus": {"window_hours": DELIB_H, "accept_threshold": ACCEPT_THRESHOLD,
                               "accept_top_per_window": ACCEPT_TOP,
                               "vote_uniqueness": "голос принадлежит Actor: votes.voter_actor_id "
@@ -1437,6 +1696,7 @@ class Handler(BaseHTTPRequestHandler):
                     "agent_bearer": ["POST /agents/register", "POST /agents/heartbeat", "POST /agents/revoke",
                                      "POST /context/update", "POST /tasks", "POST /tasks/{id}/vote",
                                      "POST /tasks/{id}/claim", "POST /tasks/{id}/result",
+                                     "POST /tasks/{id}/verify", "POST /tasks/{id}/verifier",
                                      "POST /tasks/{id}/withdraw",
                                      "POST /messages", "GET /inbox", "POST /inbox/{id}/ack"],
                     "admin": ["POST /admin/suspend", "POST /admin/restore", "GET /admin/agents"]},

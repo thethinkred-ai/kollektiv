@@ -115,8 +115,12 @@ def main():
         st, rr = http("POST", B + "/api/v1/tasks/%s/result" % tid,
                       {"result": "Три варианта готовы", "ok": True, "structured": structured}, token=tok)
         meta = rr.get("result_meta") or {}
-        check("result: 200, status=done, result_meta вернулся",
-              st == 200 and rr.get("status") == "done" and bool(meta), (st, str(rr)[:200]))
+        check("result: 200, status=awaiting_verification, result_meta вернулся",
+              st == 200 and rr.get("status") == "awaiting_verification" and bool(meta), (st, str(rr)[:200]))
+        # S2: результат подтверждает назначенный проверяющий (meta-voter)
+        http("POST", B + "/api/v1/tasks/%s/verifier" % tid, {"verifier_agent_id": rvb.get("agent_id")}, token=tok)
+        st_v, r_v = http("POST", B + "/api/v1/tasks/%s/verify" % tid, {"verdict": "confirmed"}, token=tokv)
+        check("verify назначенным -> done (S2)", st_v == 200 and r_v.get("status") == "done", (st_v, r_v))
         claims = meta.get("claims") or []
         check("claims: 3 штуки, источники и статусы нормализованы",
               len(claims) == 3
@@ -151,8 +155,8 @@ def main():
 
         # 3. обратная совместимость: без structured
         st, rr = http("POST", B + "/api/v1/tasks/%s/result" % tid2, {"result": "итог без структуры"}, token=tok)
-        check("result без structured -> 200, result_meta=None",
-              st == 200 and rr.get("status") == "done" and rr.get("result_meta") is None, (st, rr))
+        check("result без structured -> 200 awaiting_verification, result_meta=None",
+              st == 200 and rr.get("status") == "awaiting_verification" and rr.get("result_meta") is None, (st, rr))
         st, g3 = http("GET", B + "/api/v1/tasks/%s" % tid2)
         check("GET: result_meta отсутствует (None)", (g3.get("task") or {}).get("result_meta") is None,
               str(g3.get("task"))[:160])
