@@ -1196,7 +1196,7 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 
 Живой прод (30.12): схема hub v9; `task_attempts`, `verifier_assignments`, `verifications` созданы; `task_lifecycle` содержит `awaiting_verification`; `/protocol` отдаёт блок `verification`. `tests/run_all.py` — 45/45.
 
-### 15.3. S3 «Согласование и изменение условий» — 31.12.2026 (KP-1 v10, коммит см. ниже)
+### 15.3. S3 «Согласование и изменение условий» — 31.12.2026 (KP-1 v10, коммит `4a79975`)
 
 | Решение | Статус | Что сделано | Тест |
 |---|---|---|---|
