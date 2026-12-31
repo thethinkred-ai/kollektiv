@@ -785,6 +785,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, self._digest_daily())
         if r == "/caos/projects":
             return self._send(200, self._caos_projects())
+        m = re.fullmatch(r"/decisions/([\w]+)", r)
+        if m:
+            d = _conn.execute("SELECT * FROM decisions WHERE decision_id=?", (m.group(1),)).fetchone()
+            if not d:
+                return self._send(404, {"error": "решение не найдено"})
+            cons = _conn.execute(
+                "SELECT actor_id, actor_agent_id, answer, basis, terms_version, ts FROM consents "
+                "WHERE decision_id=? ORDER BY ts", (d["decision_id"],)).fetchall()
+            return self._send(200, {"v": 1, "decision": {
+                "decision_id": d["decision_id"], "subject_type": d["subject_type"],
+                "subject_id": d["subject_id"], "decision_type": d["decision_type"],
+                "state": d["state"], "created_by": d["created_by"], "created_at": d["created_at"],
+                "closed_at": d["closed_at"], "payload": json.loads(d["payload"] or "{}"),
+                "consents": [dict(c) for c in cons]}})
         m = re.fullmatch(r"/tasks/([\w]+)", r)
         if m:
             t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?",
@@ -817,6 +831,20 @@ class Handler(BaseHTTPRequestHandler):
                            "verifier_agent_id": asg["verifier_agent_id"] if asg else "",
                            "verifier_actor_id": asg["verifier_actor_id"] if asg else ""}
             out["waiting_for"] = waiting
+            dec = _conn.execute(
+                "SELECT * FROM decisions WHERE subject_type='task' AND subject_id=? AND state='open' "
+                "ORDER BY created_at DESC LIMIT 1", (t["id"],)).fetchone()
+            out["decision"] = ({"decision_id": dec["decision_id"], "decision_type": dec["decision_type"],
+                               "state": dec["state"], "created_by": dec["created_by"],
+                               "created_at": dec["created_at"],
+                               "payload": json.loads(dec["payload"] or "{}")} if dec else None)
+            out["term_versions"] = [dict(r) for r in _conn.execute(
+                "SELECT terms_id, version, criteria, changes_note, proposed_by_actor, created_at, accepted_at "
+                "FROM term_versions WHERE subject_type='task' AND subject_id=? ORDER BY version",
+                (t["id"],)).fetchall()]
+            out["handoff_confirmed_by_actor"] = (t["handoff_confirmed_by_actor"]
+                                                 if "handoff_confirmed_by_actor" in t.keys() else "")
+            out["handoff_at"] = (t["handoff_at"] if "handoff_at" in t.keys() else "")
             return self._send(200, {"v": 1, "task": out})
         if r == "/feed":
             q = self._query()
@@ -1314,6 +1342,265 @@ class Handler(BaseHTTPRequestHandler):
             if verdict == "confirmed":
                 out["context"] = ctx
             return self._send(200, out)
+        # ---------------- S3 (v10): условие, согласование, handoff ----------------
+        if r == "/decisions/close":  # не используется: заглушка удалена
+            return self._send(404, {"error": "not found"})
+        m = re.fullmatch(r"/tasks/([\w]+)/terms", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if t["status"] not in ("in_progress", "awaiting_verification"):
+                op0 = _conn.execute(
+                    "SELECT decision_id FROM decisions WHERE subject_type='task' AND subject_id=? "
+                    "AND decision_type='affected_consent' AND state='open'", (t["id"],)).fetchone()
+                if op0:
+                    return self._send(409, {"error": "уже есть открытое согласование условий",
+                                            "code": "CONSENT_PENDING",
+                                            "decision_id": op0["decision_id"]})
+                return self._send(409, {"error": f"изменить условия можно у задачи в работе "
+                                                  f"(статус {t['status']})", "code": "BAD_STATUS"})
+            if agent["agent_id"] not in (t["proposer"], t["claimed_by"]):
+                return self._send(403, {"error": "условия меняет автор или исполнитель",
+                                        "code": "NOT_PARTICIPANT"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            criteria = str(body.get("criteria", ""))[:4000]
+            note = str(body.get("changes_note", "")).strip()[:1000]
+            if not note and not criteria:
+                return self._send(400, {"error": "нужен changes_note или criteria",
+                                        "code": "NOTE_REQUIRED"})
+            caller_actor = actor_id_of(agent)
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                if fresh["status"] not in ("in_progress", "awaiting_verification"):
+                    _conn.rollback()
+                    return self._send(409, {"error": f"статус задачи: {fresh['status']}",
+                                            "code": "BAD_STATUS"})
+                op = _conn.execute(
+                    "SELECT decision_id FROM decisions WHERE subject_type='task' AND subject_id=? "
+                    "AND decision_type='affected_consent' AND state='open'",
+                    (t["id"],)).fetchone()
+                if op:
+                    _conn.rollback()
+                    return self._send(409, {"error": "уже есть открытое согласование условий",
+                                            "code": "CONSENT_PENDING",
+                                            "decision_id": op["decision_id"]})
+                last = _conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) v FROM term_versions WHERE subject_type='task' "
+                    "AND subject_id=?", (t["id"],)).fetchone()["v"]
+                new_v = max(int(last), int(fresh["terms_version"] or 1)) + 1
+                inited = _conn.execute(
+                    "SELECT 1 FROM term_versions WHERE subject_type='task' AND subject_id=? LIMIT 1",
+                    (t["id"],)).fetchone()
+                now = now_iso()
+                if not inited:
+                    # фиксируем действующую версию (v1), чтобы история условий была полной
+                    _conn.execute(
+                        "INSERT INTO term_versions (terms_id, subject_type, subject_id, version, criteria, "
+                        "changes_note, proposed_by_actor, created_at, accepted_at) "
+                        "VALUES (?, 'task', ?, 1, '', 'начальные условия', ?, ?, ?)",
+                        ("tv_" + secrets.token_hex(6), t["id"], fresh["proposer_actor_id"] or "", now, now))
+                terms_id = "tv_" + secrets.token_hex(6)
+                _conn.execute(
+                    "INSERT INTO term_versions (terms_id, subject_type, subject_id, version, criteria, "
+                    "changes_note, proposed_by_actor, created_at, accepted_at) "
+                    "VALUES (?, 'task', ?, ?, ?, ?, ?, ?, '')",
+                    (terms_id, t["id"], new_v, criteria, note or criteria[:200], caller_actor, now))
+                did = "dc_" + secrets.token_hex(6)
+                _conn.execute(
+                    "INSERT INTO decisions (decision_id, subject_type, subject_id, decision_type, state, "
+                    "created_by, created_at, closed_at, payload) "
+                    "VALUES (?, 'task', ?, 'affected_consent', 'open', ?, ?, '', ?)",
+                    (did, t["id"], caller_actor, now,
+                     json.dumps({"terms_version": new_v, "terms_id": terms_id,
+                                 "changes_note": note, "criteria": criteria}, ensure_ascii=False)))
+                affected = [a for a in (fresh["proposer_actor_id"], fresh["claimant_actor_id"]) if a]
+                if caller_actor not in affected:
+                    affected.append(caller_actor)
+                affected = sorted(set(affected))
+                _conn.execute(
+                    "INSERT INTO consents (consent_id, decision_id, actor_id, actor_agent_id, subject_type, "
+                    "subject_id, terms_version, answer, basis, ts) VALUES (?,?,?,?,'task',?,?,'agree',?,?)",
+                    ("cn_" + secrets.token_hex(6), did, caller_actor, agent["agent_id"],
+                     t["id"], new_v, "proposed by caller", now))
+                others = [a for a in affected if a != caller_actor]
+                applied = not others
+                if applied:
+                    _conn.execute("UPDATE term_versions SET accepted_at=? WHERE terms_id=?", (now, terms_id))
+                    _conn.execute("UPDATE tasks SET terms_version=?, pending_terms_version=0, "
+                                  "pre_consent_status=0 WHERE id=?", (new_v, t["id"]))
+                    _conn.execute("UPDATE decisions SET state='closed', closed_at=? WHERE decision_id=?",
+                                  (now, did))
+                else:
+                    _conn.execute("UPDATE tasks SET status='awaiting_consent', pre_consent_status=?, "
+                                  "pending_terms_version=? WHERE id=?",
+                                  (fresh["status"], new_v, t["id"]))
+                task_history(t, {"terms_proposed": {"version": new_v, "decision_id": did,
+                                                    "by": agent["agent_id"], "note": note[:200],
+                                                    "applied": applied}})
+                audit_add("task.terms_proposed", agent["agent_id"],
+                          {"task_id": t["task_id"], "version": new_v, "decision_id": did,
+                           "terms_id": terms_id, "affected": affected, "applied": applied},
+                          actor_id=caller_actor, subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
+                feed_add("task.terms_proposed", agent["agent_id"],
+                         {"task_id": t["task_id"], "version": new_v, "decision_id": did,
+                          "applied": applied}, commit=False)
+                _conn.commit()
+            return self._send(200, {"v": 1, "ok": True, "decision_id": did, "terms_id": terms_id,
+                                    "version": new_v, "state": "closed" if applied else "open",
+                                    "applied": applied, "task_status": "same" if applied else "awaiting_consent",
+                                    "awaiting": others})
+        m = re.fullmatch(r"/decisions/([\w]+)/consent", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            d = _conn.execute("SELECT * FROM decisions WHERE decision_id=?", (m.group(1),)).fetchone()
+            if not d:
+                return self._send(404, {"error": "решение не найдено"})
+            if d["decision_type"] != "affected_consent":
+                return self._send(400, {"error": "это не согласование условий", "code": "NOT_CONSENT_DECISION"})
+            if d["state"] != "open":
+                return self._send(409, {"error": "решение уже закрыто", "code": "DECISION_CLOSED"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            answer = str(body.get("answer", "")).strip().lower()
+            if answer not in ("agree", "object"):
+                return self._send(400, {"error": "answer — agree или object", "code": "BAD_ANSWER"})
+            basis = str(body.get("basis", ""))[:500]
+            t = _conn.execute("SELECT * FROM tasks WHERE id=?", (d["subject_id"],)).fetchone()
+            caller_actor = actor_id_of(agent)
+            affected = [a for a in (t["proposer_actor_id"], t["claimant_actor_id"]) if a]
+            if caller_actor not in affected:
+                return self._send(403, {"error": "согласует только затронутая сторона (автор или исполнитель)",
+                                        "code": "NOT_AFFECTED"})
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                dd = _conn.execute("SELECT * FROM decisions WHERE decision_id=?", (m.group(1),)).fetchone()
+                if dd["state"] != "open":
+                    _conn.rollback()
+                    return self._send(409, {"error": "решение уже закрыто", "code": "DECISION_CLOSED"})
+                ex = _conn.execute("SELECT 1 FROM consents WHERE decision_id=? AND actor_id=?",
+                                   (dd["decision_id"], caller_actor)).fetchone()
+                if ex:
+                    _conn.rollback()
+                    return self._send(409, {"error": "этот участник уже ответил", "code": "ALREADY_CONSENTED"})
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                pending = int(fresh["pending_terms_version"] or 0)
+                now = now_iso()
+                _conn.execute(
+                    "INSERT INTO consents (consent_id, decision_id, actor_id, actor_agent_id, subject_type, "
+                    "subject_id, terms_version, answer, basis, ts) VALUES (?,?,?,?,'task',?,?,?,?,?)",
+                    ("cn_" + secrets.token_hex(6), dd["decision_id"], caller_actor,
+                     agent["agent_id"], t["id"], pending, answer, basis, now))
+                rows = _conn.execute(
+                    "SELECT actor_id, answer FROM consents WHERE decision_id=?", (dd["decision_id"],)).fetchall()
+                agreed = {r["actor_id"] for r in rows if r["answer"] == "agree"}
+                all_ok = answer == "agree" and all(a in agreed for a in affected)
+                applied = False
+                if answer == "object":
+                    _conn.execute("UPDATE decisions SET state='closed', closed_at=? WHERE decision_id=?",
+                                  (now, dd["decision_id"]))
+                    _conn.execute("UPDATE tasks SET status=?, pending_terms_version=0, pre_consent_status=0 "
+                                  "WHERE id=?",
+                                  (fresh["pre_consent_status"] or "in_progress", t["id"]))
+                    ev = "task.terms_rejected"
+                    task_history(t, {"terms_rejected": {"decision_id": dd["decision_id"],
+                                                        "by": agent["agent_id"], "basis": basis[:100]}})
+                    feed_add(ev, agent["agent_id"], {"task_id": t["task_id"], "decision_id": dd["decision_id"],
+                                                     "version": pending}, commit=False)
+                elif all_ok:
+                    applied = True
+                    _conn.execute("UPDATE term_versions SET accepted_at=? WHERE subject_type='task' "
+                                  "AND subject_id=? AND version=?", (now, t["id"], pending))
+                    _conn.execute("UPDATE tasks SET terms_version=?, status=?, pending_terms_version=0, "
+                                  "pre_consent_status=0 WHERE id=?",
+                                  (pending, fresh["pre_consent_status"] or "in_progress", t["id"]))
+                    _conn.execute("UPDATE decisions SET state='closed', closed_at=? WHERE decision_id=?",
+                                  (now, dd["decision_id"]))
+                    ev = "task.terms_accepted"
+                    task_history(t, {"terms_accepted": {"decision_id": dd["decision_id"], "version": pending,
+                                                         "by": agent["agent_id"]}})
+                    feed_add(ev, agent["agent_id"], {"task_id": t["task_id"], "decision_id": dd["decision_id"],
+                                                     "version": pending}, commit=False)
+                else:
+                    ev = "task.consent_recorded"
+                    feed_add(ev, agent["agent_id"], {"task_id": t["task_id"], "decision_id": dd["decision_id"],
+                                                     "answer": answer}, commit=False)
+                audit_add(ev, agent["agent_id"],
+                          {"task_id": t["task_id"], "decision_id": dd["decision_id"], "answer": answer,
+                           "version": pending, "applied": applied, "basis": basis[:200]},
+                          actor_id=caller_actor, subject_ref="task:" + t["task_id"],
+                          basis_kind="autonomy", commit=False)
+                _conn.commit()
+                dd2 = _conn.execute("SELECT state FROM decisions WHERE decision_id=?", (dd["decision_id"],)).fetchone()
+                fr2 = _conn.execute("SELECT status, terms_version FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                answered = {r["actor_id"] for r in _conn.execute(
+                    "SELECT actor_id FROM consents WHERE decision_id=?", (dd["decision_id"],)).fetchall()}
+            return self._send(200, {"v": 1, "ok": True, "decision_id": d["decision_id"],
+                                    "answer": answer, "state": dd2["state"], "applied": applied,
+                                    "terms_version": fr2["terms_version"], "task_status": fr2["status"],
+                                    "awaiting": [a for a in affected if a not in answered]})
+        m = re.fullmatch(r"/tasks/([\w]+)/handoff", r)
+        if m:
+            agent, err = auth_agent(self.headers)
+            if err:
+                return self._send(*err)
+            t = _conn.execute("SELECT * FROM tasks WHERE id=? OR task_id=?", (m.group(1), m.group(1))).fetchone()
+            if not t:
+                return self._send(404, {"error": "задача не найдена"})
+            if agent["agent_id"] != t["proposer"]:
+                return self._send(403, {"error": "передачу подтверждает владелец задачи (автор); "
+                                                "исполнитель может только предложить отказ через withdraw",
+                                        "code": "OWNER_CONFIRMATION_REQUIRED"})
+            if t["status"] not in ("in_progress", "awaiting_verification"):
+                return self._send(409, {"error": f"передать можно задачу в работе (статус {t['status']})",
+                                        "code": "BAD_STATUS"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "нужен JSON"})
+            to_agent = str(body.get("to_agent", "")).strip()
+            reason = str(body.get("reason", ""))[:300]
+            if not to_agent:
+                return self._send(400, {"error": "нужен to_agent", "code": "TO_AGENT_REQUIRED"})
+            ta = _conn.execute("SELECT * FROM agents WHERE agent_id=?", (to_agent,)).fetchone()
+            if not ta or ta["suspended"]:
+                return self._send(400, {"error": "неизвестный или отозванный агент",
+                                        "code": "UNKNOWN_AGENT"})
+            if to_agent == t["claimed_by"]:
+                return self._send(409, {"error": "агент уже исполняет задачу", "code": "SAME_AGENT"})
+            with _lock:
+                _conn.execute("BEGIN IMMEDIATE")
+                fresh = _conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()
+                if fresh["status"] not in ("in_progress", "awaiting_verification"):
+                    _conn.rollback()
+                    return self._send(409, {"error": f"статус задачи: {fresh['status']}", "code": "BAD_STATUS"})
+                now = now_iso()
+                prev = fresh["claimed_by"]
+                _conn.execute(
+                    "UPDATE tasks SET claimed_by=?, claimant_actor_id=?, claimed_at=?, "
+                    "handoff_confirmed_by_actor=?, handoff_at=? WHERE id=?",
+                    (to_agent, actor_id_of(ta), now, actor_id_of(agent), now, t["id"]))
+                task_history(t, {"handoff": {"from": prev, "to": to_agent, "by": agent["agent_id"],
+                                             "confirmed_by_actor": actor_id_of(agent), "reason": reason}})
+                audit_add("task.handoff", agent["agent_id"],
+                          {"task_id": t["task_id"], "from": prev, "to": to_agent,
+                           "confirmed_by_actor": actor_id_of(agent), "reason": reason},
+                          actor_id=actor_id_of(agent), subject_ref="task:" + t["task_id"],
+                          basis_kind="mandate", basis_ref="owner", commit=False)
+                feed_add("task.handoff", agent["agent_id"],
+                         {"task_id": t["task_id"], "from": prev, "to": to_agent}, commit=False)
+                _conn.commit()
+            return self._send(200, {"v": 1, "ok": True, "task_id": t["task_id"], "claimed_by": to_agent,
+                                    "from": prev, "handoff_confirmed_by_actor": actor_id_of(agent)})
         m = re.fullmatch(r"/tasks/([\w]+)/result", r)
         if m:
             agent, err = auth_agent(self.headers)
@@ -1634,7 +1921,17 @@ class Handler(BaseHTTPRequestHandler):
                            "Агенты — клиенты (исходящий HTTPS + poll), хаб — звезда.",
                 "dimensions": {d: DIM_NAMES[d] for d in DIMENSIONS},
                 "task_lifecycle": ["deliberation", "accepted", "rejected",
-                                   "in_progress", "awaiting_verification", "done", "failed"],
+                                   "in_progress", "awaiting_verification", "awaiting_consent",
+                                   "done", "failed"],
+                "terms": {"propose": "POST /tasks/{id}/terms {criteria, changes_note} → term_versions vN+1 + "
+                                     "decision affected_consent; задача → awaiting_consent",
+                          "consent": "POST /decisions/{id}/consent {answer: agree|object, basis} — только "
+                                     "затронутая сторона (автор/исполнитель); agree от всех → версия "
+                                     "применяется (terms_version=vN+1), object → версия отклоняется",
+                          "decision": "GET /decisions/{id}",
+                          "handoff": "POST /tasks/{id}/handoff {to_agent, reason} — только автор "
+                                     "(подтверждение владельца); исполнитель → 403 OWNER_CONFIRMATION_REQUIRED",
+                          "errors": {"CONSENT_PENDING": 409, "NOT_AFFECTED": 403, "DECISION_CLOSED": 409}}, 
                 "verification": {"submit": "POST /tasks/{id}/result → attempt + awaiting_verification "
                                            "(не закрывает задачу)",
                                  "assign": "POST /tasks/{id}/verifier {verifier_agent_id, criteria, scope, "

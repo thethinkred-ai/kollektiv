@@ -299,7 +299,9 @@ verifications, evaluations, processes, circles, inbox/audit/feed/metrics/context
 две строки в `task_attempts` со связью; (3) `attempt_id` в сдаче = строке в `task_attempts`;
 (4) в `verifications` есть `verifier_actor_id`, `attempt_id`, `mode`; (5) `run_all.py` зелёный.
 
-### S3. Согласование и изменение условий (P2) — объём L
+### S3. Согласование и изменение условий (P2) — объём L — **KP-1 часть сделана 31.12.2026 (v10)**
+
+**Статус:** KP-1 — реализовано: v10 (`decisions`, `consents`, `term_versions`, `actor_links`, `vote_conflicts`, `mandates`, `tasks.pending_terms_version/pre_consent_status/handoff_*`, триггер неизменяемости `decision_type`); `POST /tasks/{id}/terms`, `POST /decisions/{id}/consent`, `GET /decisions/{id}`, `POST /tasks/{id}/handoff`; статус `awaiting_consent`; `tests/test_s3_terms_consent.py` (22) + `tests/test_s3_handoff.py` (12); `run_all.py` 48/48. Не сделано: связывание идентичностей и `vote_conflicts` (1.11–1.12), логика `mandates`, KP-2 versions terms/consent — следующий шаг. Журнал — REVIEW §15.3.
 
 **Решения:** 1.11, 1.12 (в т.ч. 1.12.1), 1.13, 1.14, 1.16, E1, E2 (`awaiting_consent`).
 

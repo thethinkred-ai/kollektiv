@@ -234,6 +234,68 @@ def _add_verification_lifecycle(conn):
         conn.execute("ALTER TABLE tasks ADD COLUMN submitted_at TEXT NOT NULL DEFAULT ''")
 
 
+def _add_terms_decisions(conn):
+    """v10 (S3): согласование и изменение условий.
+
+    1.11: actor_links (связи идентичностей); 1.12: vote_conflicts; 1.13: mandates (таблица);
+    1.12/1.16/E1: decisions + consents (decision_type: consultation|voting|affected_consent,
+    state: open|closed); term_versions (версии условий); задачи: pending_terms_version,
+    pre_consent_status, handoff_confirmed_by_actor, handoff_at.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS actor_links ("
+        "link_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, system TEXT NOT NULL DEFAULT '', "
+        "external_id TEXT NOT NULL DEFAULT '', confirmed_by TEXT NOT NULL DEFAULT '', "
+        "confirmed_at TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', "
+        "revoked_at TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_actor_links_actor ON actor_links(actor_id, revoked_at)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vote_conflicts ("
+        "conflict_id TEXT PRIMARY KEY, poll_ref TEXT NOT NULL DEFAULT '', actor_id TEXT NOT NULL, "
+        "vote_a TEXT NOT NULL DEFAULT '', vote_b TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL DEFAULT 'open', ts TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS mandates ("
+        "mandate_id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, holder_user_id TEXT NOT NULL DEFAULT '', "
+        "agent_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', "
+        "valid_from TEXT NOT NULL DEFAULT '', valid_until TEXT NOT NULL DEFAULT '', "
+        "revoked_at TEXT NOT NULL DEFAULT '', revoked_by TEXT NOT NULL DEFAULT '')")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS decisions ("
+        "decision_id TEXT PRIMARY KEY, subject_type TEXT NOT NULL DEFAULT 'task', "
+        "subject_id INTEGER NOT NULL, decision_type TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', "
+        "created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '', "
+        "payload TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(subject_type, subject_id, state)")
+    # E1/критерий S3 (2): decision_type не меняется после создания
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS decisions_type_immutable "
+        "BEFORE UPDATE OF decision_type ON decisions "
+        "WHEN NEW.decision_type <> OLD.decision_type "
+        "BEGIN SELECT RAISE(ABORT, 'decision_type is immutable'); END")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS consents ("
+        "consent_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, actor_id TEXT NOT NULL, "
+        "actor_agent_id TEXT NOT NULL DEFAULT '', subject_type TEXT NOT NULL DEFAULT 'task', "
+        "subject_id INTEGER NOT NULL, terms_version INTEGER NOT NULL DEFAULT 0, "
+        "answer TEXT NOT NULL, basis TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL, "
+        "UNIQUE(decision_id, actor_id))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS term_versions ("
+        "terms_id TEXT PRIMARY KEY, subject_type TEXT NOT NULL DEFAULT 'task', "
+        "subject_id INTEGER NOT NULL, version INTEGER NOT NULL, criteria TEXT NOT NULL DEFAULT '', "
+        "changes_note TEXT NOT NULL DEFAULT '', proposed_by_actor TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL, accepted_at TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_term_versions ON term_versions(subject_type, subject_id, version)")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    for col in ("pending_terms_version", "pre_consent_status"):
+        if col not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % col)
+    for col in ("handoff_confirmed_by_actor", "handoff_at"):
+        if col not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % col)
+
+
 MIGRATIONS = [
     (1, "base", SCHEMA),
     (2, "context_snapshots", _add_context_snapshots),
@@ -244,4 +306,5 @@ MIGRATIONS = [
     (7, "task_caos_project", _add_task_caos_project),
     (8, "actors_audit", _add_actors_audit),
     (9, "verification_lifecycle", _add_verification_lifecycle),
+    (10, "terms_decisions", _add_terms_decisions),
 ]

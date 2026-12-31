@@ -39,6 +39,8 @@ ORDER = [
     "test_s1_access_audit.py",
     "test_s2_lifecycle.py",
     "test_s2_kp2_lifecycle.py",
+    "test_s3_terms_consent.py",
+    "test_s3_handoff.py",
     "test_kp2_audit.py",
     "test_kp2_autonomy.py",
     "test_kp2_beta.py",

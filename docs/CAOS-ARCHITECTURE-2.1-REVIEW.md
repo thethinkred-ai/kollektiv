@@ -1195,3 +1195,15 @@ Notion и т. п.), аккаунта в CAOS ThinkRed нет, а принять 
 | KP-2 `deliver`/`verify` | сделано 30.12.2026 (KP-2 v13) | `commitments.terms_version/attempts_count/submitted_at`; `commitment_attempts`; `commitment_verifiers` (владелец назначает, замена — feed+revoked_at); `POST /commitments/{id}/deliver` → `awaiting_verification` + попытка; `POST /commitments/{id}/verifier`; `POST /commitments/{id}/verify` в статусе awaiting — только назначенный (`confirmed` → `fulfilled`, `rework` → `active`, новая попытка с `parent_attempt_id`); `verifications` + attempt_id/verifier_actor_id/verifier_agent_id/mode=assigned; GET отдаёт attempts/verifier/waiting_for. Старый P2-5-путь верификации (не-awaiting) сохранён | `tests/test_s2_kp2_lifecycle.py` (14/14) |
 
 Живой прод (30.12): схема hub v9; `task_attempts`, `verifier_assignments`, `verifications` созданы; `task_lifecycle` содержит `awaiting_verification`; `/protocol` отдаёт блок `verification`. `tests/run_all.py` — 45/45.
+
+### 15.3. S3 «Согласование и изменение условий» — 31.12.2026 (KP-1 v10, коммит см. ниже)
+
+| Решение | Статус | Что сделано | Тест |
+|---|---|---|---|
+| 1.11–1.13 схемы | частично | таблицы `actor_links`, `vote_conflicts`, `mandates` созданы (v10); endpoints связывания и проверка мандатов — не начаты | — |
+| 1.16 / E1 решения | реализовано (KP-1) | `decisions` (`consultation|voting|affected_consent`, `state open|closed`), `consents` (`UNIQUE(decision_id, actor_id)`), триггер `decisions_type_immutable` (decision_type неизменяем) | `tests/test_s3_terms_consent.py` (22) |
+| 1.12 / 1.16 условия | реализовано (KP-1) | `term_versions`, `POST /tasks/{id}/terms` → vN+1 + decision; задача → `awaiting_consent` (`pre_consent_status`); `POST /decisions/{id}/consent {agree|object}` — только затронутая сторона; все `agree` → `tasks.terms_version=vN+1`, `accepted_at`; `object` → версия отклоняется; `GET /decisions/{id}`; `GET /tasks/{id}` отдаёт `decision`, `term_versions`, `handoff_*` | `tests/test_s3_terms_consent.py` |
+| 1.14 handoff | реализовано (KP-1) | `POST /tasks/{id}/handoff {to_agent, reason}` — только автор (владелец): исполнитель → 403 `OWNER_CONFIRMATION_REQUIRED`; меняет `claimed_by`/`claimant_actor_id`, пишет `handoff_confirmed_by_actor`, `handoff_at`, history, `audit_event task.handoff`; в `done` → 409 | `tests/test_s3_handoff.py` (12) |
+| KP-2 (commitments) | не начато | `/commitments/{id}/terms`, `/decisions/{id}/consent` для обязательств — следующий шаг | — |
+
+Живой прод (31.12): схема hub v10, таблицы и триггер созданы, `/protocol` отдаёт `awaiting_consent` и блок `terms`; `run_all.py` — 48/48. Критерии приёмки S3: (1) выполнено для KP-1, (2) выполнено (триггер), (3) не начато (связи идентичностей), (4) выполнено, (5) да.
